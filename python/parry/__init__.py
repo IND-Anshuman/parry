@@ -15,13 +15,21 @@ from pathlib import Path
 from typing import Any, TypeVar
 
 from . import _patch, _state
-from ._core import AsyncCachedRawResponse, CachedRawResponse, Parry, ParryStats
-from ._errors import BudgetExceeded, ParryError, RateLimited, UnpricedModel
+from ._backends import RedisState, SQLiteState
+from ._budget import BudgetBook, BudgetState
+from ._core import AsyncCachedRawResponse, CachedRawResponse, Parry, ParryStats, ToolReservation
+from ._errors import (
+    BudgetExceeded,
+    ParryError,
+    RateLimited,
+    StateUnavailable,
+    UnpricedModel,
+)
 from ._parry_native import Cache, Cost, RateLimit, Retry, count_tokens, estimate_tokens
 from ._queue import RetryQueue
 from ._redact import Redactor
 
-__version__ = "0.4.0"
+__version__ = "0.5.0"
 
 __all__ = [
     "AsyncCachedRawResponse",
@@ -37,7 +45,13 @@ __all__ = [
     "Redactor",
     "Retry",
     "RetryQueue",
+    "ToolReservation",
     "UnpricedModel",
+    "StateUnavailable",
+    "BudgetState",
+    "BudgetBook",
+    "SQLiteState",
+    "RedisState",
     "bypass",
     "count_tokens",
     "doctor",
@@ -110,7 +124,13 @@ def install(
             if on
         )
         _patch.apply(sync=sync, async_=async_, providers=providers)
-        return guard
+    if _state.disabled():
+        logging.getLogger("parry").warning(
+            "parry: %s is set; every LLM call passes straight through to the SDK "
+            "(no cache, rate limits, budgets, retries or accounting)",
+            _state.DISABLE_ENV,
+        )
+    return guard
 
 
 def install_async(guard: Parry | None = None, **options: Any) -> Parry:
@@ -119,10 +139,13 @@ def install_async(guard: Parry | None = None, **options: Any) -> Parry:
 
 
 def uninstall() -> None:
-    """Remove every hook and forget the global guard."""
+    """Remove every hook and forget the global guard (its queued storage
+    writes are flushed first)."""
     with _state.lock:
         _patch.restore()
-        _state.global_guard = None
+        guard, _state.global_guard = _state.global_guard, None
+    if guard is not None:
+        guard.flush()
 
 
 def is_installed() -> bool:
