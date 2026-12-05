@@ -20,10 +20,14 @@ def stats_payload(store: SQLiteStore) -> dict[str, Any]:
     life = store.spend()
     today = store.spend(start_of_today())
     by_model = store.spend_by_model()
+    by_scope = store.spend_by_scope()
+    cache = store.cache_summary()
     return {
         "lifetime": life.__dict__ if life else None,
         "today": today.__dict__ if today else None,
         "by_model": [{"model": name, **summary.__dict__} for name, summary in by_model],
+        "by_scope": [{"scope": name, **summary.__dict__} for name, summary in by_scope],
+        "cache": cache.__dict__ if cache else None,
     }
 
 

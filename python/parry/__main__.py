@@ -29,6 +29,8 @@ def _stats(args: argparse.Namespace) -> int:
     life = store.spend()
     today = store.spend(start_of_today())
     rows = store.spend_by_model()
+    scopes = store.spend_by_scope()
+    cache = store.cache_summary()
     store.close()
     if life is None or today is None:
         return 1
@@ -39,6 +41,8 @@ def _stats(args: argparse.Namespace) -> int:
                     "lifetime": life.__dict__,
                     "today": today.__dict__,
                     "by_model": {k: v.__dict__ for k, v in rows},
+                    "by_scope": {k: v.__dict__ for k, v in scopes},
+                    "cache": cache.__dict__ if cache else None,
                 },
                 indent=2,
             )
@@ -48,9 +52,16 @@ def _stats(args: argparse.Namespace) -> int:
         f"lifetime  ${life.cost_usd:.4f}  {life.requests} requests  {life.input_tokens} in / {life.output_tokens} out"
     )
     print(f"today     ${today.cost_usd:.4f}  {today.requests} requests")
+    if cache is not None and cache.hits:
+        print(f"cache     {cache.hits} hits, ${cache.saved_usd:.4f} saved")
     if rows:
         print()
         for name, s in rows:
+            print(f"  {name:<44} {s.requests:>7} req  ${s.cost_usd:>10.4f}")
+    if scopes:
+        print()
+        print("by scope")
+        for name, s in scopes:
             print(f"  {name:<44} {s.requests:>7} req  ${s.cost_usd:>10.4f}")
     return 0
 
