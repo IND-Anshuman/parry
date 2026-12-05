@@ -158,3 +158,27 @@ async def test_async_retry(mock, async_anthropic_client):
         model="claude-haiku-5-5", max_tokens=10, messages=[{"role": "user", "content": "hi"}]
     )
     assert guard.stats.retries == 2 and mock.count() == 3
+
+
+# --- parry + SDK retries never multiply --------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("sdk_retries", "max_attempts", "expected_requests"),
+    [
+        (0, 3, 3),  # parry is the only retry layer
+        (2, 3, 3),  # SDK default: the SDK's 3 attempts already use the budget
+        (2, 6, 6),  # two parry attempts x three SDK attempts
+        (5, 3, 6),  # the SDK's own setting is never cut short
+    ],
+)
+def test_sdk_and_parry_retries_do_not_multiply(mock, sdk_retries, max_attempts, expected_requests):
+    import openai
+
+    client = openai.OpenAI(base_url=f"{mock.url}/v1", api_key="k", max_retries=sdk_retries)
+    parry.install(cache=False, max_attempts=max_attempts, retry_base_delay=0.001)
+    mock.state.retry_after = "0.001"
+    mock.state.failures.extend([429] * 20)
+    with pytest.raises(openai.RateLimitError):
+        chat(client)
+    assert mock.count("/chat/completions") == expected_requests
