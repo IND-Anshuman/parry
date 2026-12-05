@@ -99,6 +99,34 @@ jobs:
           uv pip install -e . --no-deps
           python -m pytest -q --ignore=tests/test_langchain_integration.py --ignore=tests/test_llamaindex_integration.py
 
+  shared-state:
+    # Budgets and rate limits shared through Redis run Lua on the server, so
+    # they are tested against a real Redis here (they skip without REDIS_URL).
+    name: Shared state on Redis
+    runs-on: ubuntu-latest
+    services:
+      redis:
+        image: redis:7
+        ports: ["6379:6379"]
+        options: >-
+          --health-cmd "redis-cli ping" --health-interval 2s
+          --health-timeout 2s --health-retries 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.99.1"
+      - uses: Swatinem/rust-cache@v2
+      - uses: astral-sh/setup-uv@v6
+      - name: Test shared state
+        env:
+          REDIS_URL: redis://localhost:6379/0
+        run: |
+          uv venv --python 3.13 .venv && source .venv/bin/activate
+          uv pip install maturin pytest pytest-asyncio openai anthropic "redis>=5"
+          uv pip install -e . --no-deps
+          python -m pytest -q tests/test_redis_state.py tests/test_shared_state.py
+
   bench:
     name: Overhead benchmark
     runs-on: ubuntu-latest
