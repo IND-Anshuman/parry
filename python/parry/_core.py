@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 import asyncio
+import contextvars
 import inspect
 import logging
 import threading
 import time
-from collections.abc import Callable, Iterable, Mapping
-from contextlib import suppress
+import weakref
+from collections.abc import Callable, Iterable, Iterator, Mapping
+from contextlib import contextmanager, suppress
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Literal
@@ -26,11 +28,13 @@ from ._adapters import (
     raw_mode,
     request_json,
 )
-from ._errors import BudgetExceeded, ParryError, RateLimited, UnpricedModel
+from ._backends import open_state
+from ._budget import GLOBAL, BudgetBook, BudgetState, Rejection, period_seconds
+from ._errors import BudgetExceeded, ParryError, RateLimited, StateUnavailable, UnpricedModel
 from ._parry_native import Cache, Cost, RateLimit, Retry, count_tokens, estimate_tokens
 from ._redact import Redactor
 from ._storage import SQLiteStore, start_of_today
-from ._stream import instrument_async_stream, instrument_stream
+from ._stream import Finish, instrument_async_stream, instrument_stream
 
 log = logging.getLogger("parry")
 
@@ -45,6 +49,7 @@ _COUNTERS = (
     "retries",
     "errors",
     "pii_redacted",
+    "coalesced",
 )
 
 
@@ -73,6 +78,8 @@ class ParryStats:
     retries: int = 0
     errors: int = 0
     pii_redacted: int = 0
+    coalesced: int = 0  # cache hits served by waiting on an identical in-flight call
+    tool_cost_usd: float = 0.0
     unpriced_requests: int = 0
     estimated_requests: int = 0
     by_model: dict[str, dict[str, Any]] = field(default_factory=dict)
@@ -119,6 +126,8 @@ class ParryStats:
             lines.append(
                 f"pii             {self.pii_redacted} responses kept out of the persistent cache"
             )
+        if self.tool_cost_usd:
+            lines.append(f"tool spend      {usd(self.tool_cost_usd)} (paid tool calls)")
         for model, t in self.by_model.items():
             lines.append(f"  {model:<40} {t['requests']:>6} req  {usd(t['cost_usd'])}")
         return "\n".join(lines)
@@ -174,6 +183,57 @@ class AsyncCachedRawResponse(CachedRawResponse):
 
 
 _MISS = object()
+
+# Shortest gap between two mid-stream budget probes against a shared store.
+_SHARED_PROBE_INTERVAL = 0.25
+
+# Longest a call waits for an identical in-flight call before going on its own.
+# A leader's own HTTP timeout normally ends the wait far sooner.
+_FLIGHT_WAIT = 300.0
+
+
+def _wake(fut: asyncio.Future[None]) -> None:
+    if not fut.done():
+        fut.set_result(None)
+
+
+class _Flight:
+    """One in-flight leader call for a cache key, which identical concurrent
+    calls wait on instead of each paying for the same response. Works across
+    threads and event loops."""
+
+    __slots__ = ("owner", "_event", "_waiters", "_lock")
+
+    def __init__(self) -> None:
+        self.owner = threading.get_ident()
+        self._event = threading.Event()
+        self._waiters: list[tuple[asyncio.AbstractEventLoop, asyncio.Future[None]]] = []
+        self._lock = threading.Lock()
+
+    def done(self) -> None:
+        with self._lock:
+            self._event.set()
+            waiters, self._waiters = self._waiters, []
+        for loop, fut in waiters:
+            with suppress(RuntimeError):  # that loop has already closed
+                loop.call_soon_threadsafe(_wake, fut)
+
+    def wait(self, timeout: float) -> bool:
+        return self._event.wait(timeout)
+
+    async def wait_async(self, timeout: float) -> bool:
+        loop = asyncio.get_running_loop()
+        fut: asyncio.Future[None] = loop.create_future()
+        with self._lock:
+            if self._event.is_set():
+                return True
+            self._waiters.append((loop, fut))
+        try:
+            await asyncio.wait_for(fut, timeout)
+            return True
+        except asyncio.TimeoutError:
+            return False
+
 
 # How each provider carries its API key, for key rotation. Anything not listed
 # falls back to a bearer token, which is what every OpenAI-shaped SDK uses.
@@ -261,6 +321,63 @@ class CallEvent:
     saved_usd: float = 0.0  # cost avoided, on a cache hit
 
 
+class _Hold:
+    """Budget set aside for one call while it is in flight.
+
+    Concurrent calls each check the budget before any of them has been billed,
+    so without a hold they all see the same headroom and together overshoot it.
+    A hold counts against both the call's scope budget and the guard-wide
+    ``max_cost_usd`` until the call is accounted (or fails, or its stream is
+    abandoned), so the next concurrent call sees it as committed. ``release`` is
+    idempotent and thread-safe.
+    """
+
+    __slots__ = ("_state", "hold_id", "scopes", "amount", "_open", "_lock", "__weakref__")
+
+    def __init__(
+        self, state: BudgetState, hold_id: str, scopes: tuple[str, ...], amount: float
+    ) -> None:
+        self._state = state
+        self.hold_id = hold_id
+        self.scopes = scopes  # the budgets this hold counts against
+        self.amount = amount
+        self._open = True
+        self._lock = threading.Lock()
+
+    def grow(self, amount: float) -> None:
+        """Raise the hold to ``amount`` (a stream outgrew its estimate)."""
+        with self._lock:
+            if not self._open or amount <= self.amount:
+                return
+            self.amount = amount
+        try:
+            self._state.resize(self.hold_id, amount)
+        except StateUnavailable as exc:
+            log.warning("%s", exc)
+
+    def settle(self, charges: Mapping[str, float]) -> None:
+        """Charge the call's real cost and drop the hold in one step."""
+        with self._lock:
+            was_open, self._open = self._open, False
+        try:
+            if was_open:
+                self._state.settle(charges, release=self.hold_id)
+            elif any(charges.values()):
+                self._state.settle(charges)
+        except StateUnavailable as exc:
+            log.warning("%s", exc)
+
+    def release(self) -> None:
+        with self._lock:
+            if not self._open:
+                return
+            self._open = False
+        try:
+            self._state.release(self.hold_id)
+        except StateUnavailable as exc:
+            log.warning("%s", exc)
+
+
 class _Call:
     """Per-request state while a call moves through the guard."""
 
@@ -277,10 +394,17 @@ class _Call:
         "mode",
         "streaming",
         "key",
+        "scope",
+        "hold",
+        "flight",
         "_json",
         "_json_done",
         "_prompt_tokens",
         "_start_ns",
+        "_probe_tick",
+        "_out_chars",
+        "_out_tokens",
+        "_probe_at",
     )
 
     def __init__(
@@ -306,10 +430,17 @@ class _Call:
         # A stream is requested either by a ``stream=True`` flag (OpenAI,
         # Anthropic) or by calling a dedicated streaming method (Google).
         self.streaming = kwargs.get("stream") is True or is_stream
+        self.scope = guard._active_scope()  # tenant/budget scope at call time
+        self.hold: _Hold | None = None
+        self.flight: _Flight | None = None
         self._json: str | None = None
         self._json_done = False
         self._prompt_tokens: int | None = None
         self._start_ns = time.time_ns()  # wall-clock span start for observers
+        self._probe_tick = 0  # throttles mid-stream budget probing
+        self._out_chars = 0  # output text already token-counted by the probe
+        self._out_tokens = 0
+        self._probe_at = 0.0  # last shared-store probe (monotonic), for throttling
         self.key: str | None = None
         if guard.cache and self.mode != "stream" and adapter.cacheable_request(kwargs):
             payload = self.payload_json()
@@ -317,6 +448,9 @@ class _Call:
                 client = getattr(resource, "_client", None)
                 base_url = str(getattr(client, "base_url", ""))
                 namespace = f"{self.provider}:{adapter.endpoint}:{base_url}"
+                if guard.cache_partition == "scope" and self.scope is not None:
+                    # Tenants never share entries (or see each other's timing).
+                    namespace += f"\x00scope={self.scope}"
                 self.key = Cache.make_key(namespace, payload)
 
     def payload_json(self) -> str | None:
@@ -339,29 +473,106 @@ class _Call:
 
     # --- cache -------------------------------------------------------------
 
-    def lookup(self) -> Any:
-        if self.key is None or self.streaming:
-            return _MISS
+    def _find(self) -> tuple[Any, int, float] | None:
+        """The decoded cached response for this call's key, or None. Counts nothing."""
         g = self.guard
+        assert self.key is not None
         found = g._cache.lookup(self.key)
         if found is None and g._store is not None:
             found = g._store.get(self.key)
             if found is not None:
                 g._cache.set(self.key, *found)
+        if found is None and g._remote is not None:
+            found = g._remote.get(self.key)
+            if found is not None:
+                g._cache.set(self.key, *found)
         if found is None:
-            g._count("cache_misses")
-            return _MISS
+            return None
         blob, tokens, cost = found
         try:
-            obj = decode_response(blob)
+            return decode_response(blob), tokens, cost
         except Exception as exc:
             log.debug("parry: dropping unreadable cache entry (%s)", exc)
             g._cache.invalidate(self.key)
             if g._store is not None:
                 g._store.delete(self.key)
+            if g._remote is not None:
+                g._remote.delete(self.key)
+            return None
+
+    def _lead_or_follow(self, *, blocking: bool) -> _Flight | None:
+        """Join the in-flight call for this key. Returns the flight to wait on,
+        or None when this call is the leader (or must not wait)."""
+        assert self.key is not None
+        flight, leader = self.guard._join_flight(self.key)
+        if leader:
+            self.flight = flight
+            return None
+        if blocking and flight.owner == threading.get_ident():
+            # The leader runs on this thread (an async task on this thread's
+            # loop, or a re-entrant call): blocking here would deadlock it.
+            return None
+        return flight
+
+    def lookup(self) -> Any:
+        if self.key is None or self.streaming:
+            return _MISS
+        found = self._find()
+        if found is None and self.guard.coalesce:
+            flight = self._lead_or_follow(blocking=True)
+            if flight is not None:
+                flight.wait(_FLIGHT_WAIT)
+                found = self._find()
+                if found is not None:
+                    self.guard._count("coalesced")
+            elif self.flight is not None:
+                found = self._find()  # a previous leader may have just stored it
+        return self._serve(found)
+
+    async def lookup_async(self) -> Any:
+        if self.key is None or self.streaming:
+            return _MISS
+        found = self._find()
+        if found is None and self.guard.coalesce:
+            flight = self._lead_or_follow(blocking=False)
+            if flight is not None:
+                await flight.wait_async(_FLIGHT_WAIT)
+                found = self._find()
+                if found is not None:
+                    self.guard._count("coalesced")
+            elif self.flight is not None:
+                found = self._find()
+        return self._serve(found)
+
+    def end_flight(self) -> None:
+        """Wake the calls waiting on this leader (it has stored its response,
+        or failed and they must go ahead on their own)."""
+        if self.flight is not None:
+            assert self.key is not None
+            self.guard._end_flight(self.key, self.flight)
+            self.flight = None
+
+    def _serve(self, found: tuple[Any, int, float] | None) -> Any:
+        g = self.guard
+        if found is None:
             g._count("cache_misses")
             return _MISS
+        obj, tokens, cost = found
         g._on_hit(tokens, cost)
+        if g._store is not None:
+            g._store.record(
+                self.provider,
+                self.model,
+                0,
+                0,
+                0.0,
+                False,
+                scope=self.scope,
+                tier=self.tier,
+                cached=True,
+                latency_ms=self._latency_ms(),
+                saved_usd=cost,
+            )
         log.debug("parry: cache hit %s:%s", self.provider, self.model)
         if g._observers:
             g._emit(self._event(obj, UsageDetail(0, 0), 0.0, False, cached=True, saved=cost))
@@ -370,8 +581,11 @@ class _Call:
         return obj
 
     def _max_tokens(self) -> int | None:
-        value = self.kwargs.get("max_tokens") or self.kwargs.get("max_completion_tokens")
-        return value if isinstance(value, int) else None
+        kw = self.kwargs
+        value = (
+            kw.get("max_tokens") or kw.get("max_completion_tokens") or kw.get("max_output_tokens")
+        )
+        return value if isinstance(value, int) and not isinstance(value, bool) else None
 
     def apply_key(self) -> str | None:
         """Inject the next rotating key's auth header for this attempt, if a key
@@ -418,12 +632,73 @@ class _Call:
 
     # --- budget ------------------------------------------------------------
 
-    def check_budget(self) -> None:
+    def attempt_cap(self) -> int:
+        """How many times parry may send this call.
+
+        ``max_attempts`` bounds the total HTTP attempts, counting the retries
+        the SDK makes inside each of parry's attempts (OpenAI-shaped and
+        Anthropic clients retry twice by default). Without this the two layers
+        multiply: 3 parry attempts x 3 SDK attempts = 9 requests per call during
+        a 429 storm. A client with ``max_retries=0`` leaves parry as the only
+        retry layer, with the full ``max_attempts``.
+        """
+        cap = self.guard._retry.max_attempts
+        sdk = getattr(getattr(self.resource, "_client", None), "max_retries", 0)
+        if not isinstance(sdk, int) or isinstance(sdk, bool) or sdk <= 0:
+            return cap
+        per = sdk + 1
+        return max(1, max(cap, per) // per)
+
+    def admit(self) -> None:
+        """Check the budget and, if one applies, hold this call's worst-case cost
+        until it is accounted. Raises ``BudgetExceeded`` / ``UnpricedModel``."""
         g = self.guard
-        if g.max_cost_usd is None:
+        if not g._budget_applies(self.scope):
             return
-        tokens = self.prompt_tokens() if g._cost.total_cost_usd < g.max_cost_usd else 0
-        g.check_budget(self.model, tokens)
+        self.hold = g._admit(self.scope, self.model, self.prompt_tokens(), self._max_tokens())
+
+    def release_hold(self) -> None:
+        if self.hold is not None:
+            self.hold.release()
+
+    def stream_probe(self, acc: StreamAccumulator) -> None:
+        """Called after each stream chunk: estimate spend so far and raise
+        ``BudgetExceeded`` mid-generation if a runaway stream crosses the limit."""
+        self._probe_tick += 1
+        live = getattr(acc, "output_tokens", 0)  # Anthropic reports this cheaply
+        if not live and self._probe_tick % 16:
+            return  # tokenizing every chunk is wasteful; sample instead
+        if self.guard._state.shared:
+            # Each probe is a round trip to the shared store: a few per second
+            # is plenty to stop a runaway stream.
+            now = time.monotonic()
+            if now - self._probe_at < _SHARED_PROBE_INTERVAL:
+                return
+            self._probe_at = now
+        out = live or self._count_new_output(acc)
+        if out <= 0:
+            return
+        est = self.guard._cost.compute(self.model, self.prompt_tokens(), out) or 0.0
+        self.guard._stream_budget_guard(self.scope, self.model, est, self.hold)
+        if self.hold is not None:
+            self.hold.grow(est)  # concurrent calls see what this stream really costs
+
+    def _count_new_output(self, acc: StreamAccumulator) -> int:
+        """Running output-token estimate, tokenizing only the text added since
+        the last probe (re-counting the whole output each time is quadratic in
+        the stream's length). With several choices the new text is not all at
+        the end, but the amount of it is what the estimate needs."""
+        text = acc.output_text()
+        if len(text) > self._out_chars:
+            self._out_tokens += count_tokens(text[self._out_chars :], self.model)
+            self._out_chars = len(text)
+        return self._out_tokens
+
+    def _stream_on_feed(self) -> Finish | None:
+        g = self.guard
+        if not g.enforce_stream_budget or not g._budget_applies(self.scope):
+            return None
+        return self.stream_probe
 
     def tpm_tokens(self) -> int:
         if not self.guard._tpm_configured:
@@ -436,33 +711,72 @@ class _Call:
     # --- completion --------------------------------------------------------
 
     def complete(self, result: Any) -> Any:
-        if self.mode == "stream":
+        if self.mode == "stream" or (self.mode == "raw" and self.streaming):
+            self.release_hold()  # not metered, so nothing will settle the hold
             return result
         if self.mode == "raw":
-            if not self.streaming:
-                self.account(result.parse())
+            try:
+                parsed = result.parse()
+            except BaseException:
+                self.release_hold()
+                raise
+            self.account(parsed)
             return result
         if self.streaming:
-            return instrument_stream(result, self.adapter.accumulator(), self.on_stream_done)
+            stream = instrument_stream(
+                result, self.adapter.accumulator(), self.on_stream_done, self._stream_on_feed()
+            )
+            self._release_hold_on_gc(stream)
+            return stream
         self.account(result)
         return result
 
     async def complete_async(self, result: Any) -> Any:
-        if self.mode == "stream":
+        if self.mode == "stream" or (self.mode == "raw" and self.streaming):
+            self.release_hold()
             return result
         if self.mode == "raw":
-            if not self.streaming:
+            try:
                 parsed = result.parse()
                 if inspect.isawaitable(parsed):
                     parsed = await parsed
-                self.account(parsed)
+            except BaseException:
+                self.release_hold()
+                raise
+            self.account(parsed)
             return result
         if self.streaming:
-            return instrument_async_stream(result, self.adapter.accumulator(), self.on_stream_done)
+            stream = instrument_async_stream(
+                result, self.adapter.accumulator(), self.on_stream_done, self._stream_on_feed()
+            )
+            self._release_hold_on_gc(stream)
+            return stream
         self.account(result)
         return result
 
+    def _latency_ms(self) -> float:
+        """Wall time from the call entering the guard until now (for the ledger)."""
+        return (time.time_ns() - self._start_ns) / 1e6
+
+    def _release_hold_on_gc(self, stream: Any) -> None:
+        """A stream that is dropped without being read or closed never reports
+        back, so its hold would pin budget forever. Release it when the stream
+        object is collected (``release`` is a no-op if the stream settled)."""
+        hold = self.hold
+        if hold is None:
+            return
+        try:
+            weakref.finalize(stream, hold.release)
+        except TypeError:  # not weak-referenceable: don't risk leaking the hold
+            hold.release()
+
     def account(self, response: Any) -> None:
+        try:
+            self._account(response)
+        finally:
+            self.release_hold()  # after the charge, so the spend is never uncounted
+
+    def _account(self, response: Any) -> None:
         try:
             detail = self.adapter.usage_detailed(response)
             estimated = detail is None
@@ -470,8 +784,15 @@ class _Call:
                 detail = UsageDetail(self.prompt_tokens(), 0)
             model = _get(response, "model") or self.model
             cost = self.guard._record_tiered(
-                self.provider, str(model), detail, self.tier, estimated
+                self.provider,
+                str(model),
+                detail,
+                self.tier,
+                estimated,
+                scope=self.scope,
+                latency_ms=self._latency_ms(),
             )
+            self.guard._charge(self.scope, cost, self.hold)
             if self.key is not None and self.adapter.cacheable_response(response):
                 blob = encode_response(response)
                 persist = not self.guard._pii_blocks_persist(self, blob)
@@ -483,6 +804,12 @@ class _Call:
 
     def on_stream_done(self, acc: StreamAccumulator) -> None:
         try:
+            self._on_stream_done(acc)
+        finally:
+            self.release_hold()
+
+    def _on_stream_done(self, acc: StreamAccumulator) -> None:
+        try:
             detail = acc.usage_detail
             estimated = acc.usage is None
             if detail is None:
@@ -493,8 +820,15 @@ class _Call:
                 else:
                     detail = UsageDetail(acc.usage[0], acc.usage[1])
             cost = self.guard._record_tiered(
-                self.provider, self.model, detail, self.tier, estimated
+                self.provider,
+                self.model,
+                detail,
+                self.tier,
+                estimated,
+                scope=self.scope,
+                latency_ms=self._latency_ms(),
             )
+            self.guard._charge(self.scope, cost, self.hold)
             final = acc.result() if (self.guard._observers or self.key is not None) else None
             if self.guard._observers:
                 self.guard._emit(self._event(final, detail, cost, estimated))
@@ -506,6 +840,58 @@ class _Call:
             log.warning(
                 "parry: stream bookkeeping failed for %s:%s (%s)", self.provider, self.model, exc
             )
+
+
+class ToolReservation:
+    """A pending budget charge for a paid tool call.
+
+    Returned by :meth:`Parry.reserve_tool`. Call :meth:`settle` with the real
+    cost once the tool returns, or :meth:`release` to cancel. It is also a
+    context manager: a clean exit settles at the reserved amount, an exception
+    releases it.
+    """
+
+    __slots__ = ("_guard", "_hold_id", "_scopes", "amount", "_open")
+
+    def __init__(
+        self,
+        guard: Parry,
+        hold_id: str | None,
+        scopes: tuple[str, ...],
+        amount: float,
+        *,
+        open_: bool = True,
+    ) -> None:
+        self._guard = guard
+        self._hold_id = hold_id
+        self._scopes = scopes
+        self.amount = amount
+        self._open = open_
+
+    def settle(self, actual: float) -> None:
+        """Replace the reservation with the tool call's real cost."""
+        if not self._open:
+            return
+        if actual < 0:
+            raise ValueError("tool cost must be >= 0")
+        self._open = False
+        self._guard._settle_tool(self, actual)
+
+    def release(self) -> None:
+        """Cancel the reservation without charging."""
+        if not self._open:
+            return
+        self._open = False
+        if self._hold_id is not None:
+            self._guard._state.release(self._hold_id)
+
+    def __enter__(self) -> ToolReservation:
+        return self
+
+    def __exit__(self, exc_type: Any, *_: Any) -> None:
+        if not self._open:
+            return
+        self.release() if exc_type is not None else self.settle(self.amount)
 
 
 class Parry:
@@ -526,39 +912,61 @@ class Parry:
         on_unpriced: Literal["raise", "ignore"] = "raise",
         cache_ttl: float | None = 3600,
         cache_size: int = 10_000,
+        cache_max_bytes: int | None = 256 * 1024 * 1024,
         on_rate_limit: Literal["wait", "raise"] = "wait",
         max_wait: float = 60.0,
         max_attempts: int = 3,
         retry_base_delay: float = 0.5,
         retry_max_delay: float = 30.0,
         storage: str | Path | None = None,
+        coalesce: bool = True,
+        state: str | Path | BudgetState | None = None,
+        budget_period: str | float | None = None,
+        cache_partition: Literal["scope"] | None = None,
     ) -> None:
         if on_rate_limit not in ("wait", "raise"):
             raise ValueError("on_rate_limit must be 'wait' or 'raise'")
         if on_unpriced not in ("raise", "ignore"):
             raise ValueError("on_unpriced must be 'raise' or 'ignore'")
-        if max_cost_usd is not None and max_cost_usd < 0:
-            raise ValueError("max_cost_usd must be >= 0")
+        if cache_partition not in (None, "scope"):
+            raise ValueError("cache_partition must be None or 'scope'")
         if cache_size is None or cache_size < 1:
             raise ValueError(
                 "cache_size must be a positive integer; use cache=False to disable caching"
             )
+        if cache_max_bytes is not None and cache_max_bytes < 1:
+            raise ValueError("cache_max_bytes must be positive, or None for no memory bound")
         self.cache = cache
         self.rate_limit = rate_limit
         self.cost_tracking = cost_tracking
         self.retry = retry
+        # Budgets (guard-wide and scoped) live in a state backend: in process by
+        # default, or a shared SQLite/Redis store every process sees.
+        self._state: BudgetState = open_state(state) if state is not None else BudgetBook()
+        self._budget_period = period_seconds(budget_period)
+        self._max_cost_usd: float | None = None
         self.max_cost_usd = max_cost_usd
+        self.cache_partition = cache_partition
         self.on_unpriced = on_unpriced
         self.on_rate_limit = on_rate_limit
         self.max_wait = max_wait
         self.cache_ttl = cache_ttl
-        self._cache = Cache(max_entries=cache_size, ttl_seconds=cache_ttl)
+        # Identical concurrent cache misses wait for one provider call.
+        self.coalesce = coalesce
+        self._flights: dict[str, _Flight] = {}
+        self._flights_lock = threading.Lock()
+        self._cache = Cache(
+            max_entries=cache_size, ttl_seconds=cache_ttl, max_bytes=cache_max_bytes
+        )
         self._limiter = RateLimit()
         self._cost = Cost()
         self._retry = Retry(
             max_attempts=max_attempts, base_delay=retry_base_delay, max_delay=retry_max_delay
         )
-        self._store: SQLiteStore | None = SQLiteStore(storage) if storage else None
+        self._store: SQLiteStore | None = (
+            SQLiteStore(storage, write_behind=True) if storage else None
+        )
+        self._remote: Any = None  # shared second-level cache (set_cache("redis"))
         self._tpm_configured = False
         self._lock = threading.Lock()
         self._counts = dict.fromkeys(_COUNTERS, 0)
@@ -568,6 +976,38 @@ class Parry:
         self._observers: list[Callable[[CallEvent], None]] = []
         self._keyrings: dict[str, _Keyring] = {}
         self._redactor: Redactor | None = None
+        self._scope_var: contextvars.ContextVar[str | None] = contextvars.ContextVar(
+            "parry_scope", default=None
+        )
+        self._tool_spend = 0.0
+        self.enforce_stream_budget = True
+        # Hold prompt + max_tokens output for each in-flight call (worst case).
+        # False holds only the prompt estimate: looser, so concurrent calls can
+        # overshoot by their output cost.
+        self.budget_reserve_output = True
+
+    # --- guard-wide budget -------------------------------------------------
+
+    @property
+    def max_cost_usd(self) -> float | None:
+        """Guard-wide budget in USD (``None`` = no limit). Settable at runtime."""
+        return self._max_cost_usd
+
+    @max_cost_usd.setter
+    def max_cost_usd(self, value: float | None) -> None:
+        if value is not None and value < 0:
+            raise ValueError("max_cost_usd must be >= 0")
+        self._max_cost_usd = value
+        # In process the global scope always tracks spend, so a limit set later
+        # still counts what was spent. A shared store only holds it while a limit
+        # is set, so an unlimited guard adds no shared writes.
+        if value is not None or not self._state.shared:
+            self._state.configure(GLOBAL, value, self._budget_period)
+
+    @property
+    def _inflight(self) -> float:
+        """USD held by in-flight calls and tools against the guard-wide budget."""
+        return self._state.held(GLOBAL)
 
     # --- observers ---------------------------------------------------------
 
@@ -673,19 +1113,44 @@ class Parry:
             self._redactor = redactor or Redactor(patterns=patterns, extra=extra)
         return self
 
-    def set_cache(self, backend: str = "memory", *, path: str | Path | None = None) -> Parry:
-        """``"memory"`` (default) or ``"sqlite"`` with ``path=``. Redis is planned for a later release."""
+    def set_cache(
+        self,
+        backend: str = "memory",
+        *,
+        path: str | Path | None = None,
+        url: str | None = None,
+        client: Any = None,
+        prefix: str = "{parry}:",
+    ) -> Parry:
+        """Choose the second-level cache behind the in-memory one.
+
+        ``"memory"``: none. ``"sqlite"`` with ``path=``: a persistent cache on
+        this host (same as ``storage(path)``). ``"redis"`` with ``url=`` (or a
+        ``client=``): a cache shared by every process on every host; entries
+        keep the guard's ``cache_ttl``. A Redis outage is logged and treated as
+        a miss, never as an error.
+        """
         if backend == "memory":
             if self._store is not None:
                 self._store.close()
             self._store = None
+            self._remote = None
         elif backend == "sqlite":
             if path is None:
                 raise ValueError("set_cache('sqlite') needs path=")
             self.storage(path)
+        elif backend == "redis":
+            from ._backends import RedisCache
+
+            if client is not None:
+                self._remote = RedisCache(client, prefix=prefix)
+            elif url is not None:
+                self._remote = RedisCache.from_url(url, prefix=prefix)
+            else:
+                raise ValueError("set_cache('redis') needs url= or client=")
         else:
             raise ValueError(
-                f"unknown cache backend {backend!r}; v0.1 supports 'memory' and 'sqlite'"
+                f"unknown cache backend {backend!r}; use 'memory', 'sqlite' or 'redis'"
             )
         return self
 
@@ -693,25 +1158,55 @@ class Parry:
         """Persist the cache and the spend ledger to a SQLite file."""
         if self._store is not None:
             self._store.close()
-        self._store = SQLiteStore(path)
+        self._store = SQLiteStore(path, write_behind=True)
         return self
+
+    def flush(self) -> None:
+        """Commit any queued writes to the SQLite store now.
+
+        Cache entries and ledger rows are written in the background, in
+        batches, so a call never waits on disk. They are flushed on their own
+        within ~50 ms, at interpreter exit, on ``parry.uninstall()`` and when a
+        ``with guard:`` block ends; call this when another process must see
+        them immediately (e.g. before ``parry stats --db`` in a script).
+        """
+        if self._store is not None:
+            self._store.flush()
 
     def clear_cache(self) -> None:
         self._cache.clear()
         if self._store is not None:
             self._store.clear_cache()
+        if self._remote is not None:
+            self._remote.clear_cache()
 
     def reset_stats(self) -> None:
         """Zero the session counters and session spend (the budget restarts too)."""
         with self._lock:
             self._counts = dict.fromkeys(_COUNTERS, 0)
             self._cost_saved = 0.0
+            self._tool_spend = 0.0
         self._cost.reset()
+        if not self._state.shared:  # shared budgets belong to every process
+            self._state.reset()
+
+    def reset_budgets(self) -> None:
+        """Zero the spend of every budget (guard-wide and scoped) and restart
+        their windows. With a shared ``state`` this applies to every process."""
+        self._state.reset()
+
+    def close(self) -> None:
+        """Flush and close the SQLite store and the state backend."""
+        if self._store is not None:
+            self._store.close()
+        self._state.close()
 
     # --- building blocks for integrations and custom clients ----------------
 
     def acquire(self, provider: str, model: str, tokens: int = 0) -> None:
         """Block until the rate limiter admits one request (or raise ``RateLimited``)."""
+        if _state.disabled():
+            return
         waited: float | None = None
         while True:
             wait, waited = self._rate_wait_for(provider, model, tokens, waited)
@@ -721,6 +1216,8 @@ class Parry:
 
     async def acquire_async(self, provider: str, model: str, tokens: int = 0) -> None:
         """Async version of :meth:`acquire`."""
+        if _state.disabled():
+            return
         waited: float | None = None
         while True:
             wait, waited = self._rate_wait_for(provider, model, tokens, waited)
@@ -728,26 +1225,176 @@ class Parry:
                 return
             await asyncio.sleep(wait)
 
-    def check_budget(self, model: str = "", prompt_tokens: int = 0) -> None:
-        """Raise ``BudgetExceeded`` if a call to ``model`` would cross ``max_cost_usd``.
+    def check_budget(
+        self, model: str = "", prompt_tokens: int = 0, *, scope: str | None = None
+    ) -> None:
+        """Raise ``BudgetExceeded`` if a call to ``model`` would cross a budget.
 
-        With ``on_unpriced="raise"`` (the default), a model with no known price
-        raises :class:`UnpricedModel` instead of slipping past the budget at $0.
+        Checks the ``scope``'s budget (if one is set) first, then the
+        guard-wide ``max_cost_usd`` (which also counts paid tool spend). With
+        ``on_unpriced="raise"`` (the default), a model with no known price raises
+        :class:`UnpricedModel` instead of slipping past the budget at $0.
         """
-        limit = self.max_cost_usd
-        if limit is None:
+        if _state.disabled() or not self._budget_applies(scope):
             return
-        spent = self._cost.total_cost_usd
-        if spent >= limit:
+        need, unpriced = self._need(model, prompt_tokens)
+        adm = self._state.admit(self._budget_scopes(scope), need, unpriced=unpriced)
+        if adm.rejection is not None:
+            self._reject(adm.rejection, model, need)
+
+    def _budget_scopes(self, scope: str | None) -> list[str]:
+        out = [scope] if scope is not None else []
+        if self._max_cost_usd is not None or not self._state.shared:
+            out.append(GLOBAL)
+        return out
+
+    def _budget_applies(self, scope: str | None) -> bool:
+        if self._max_cost_usd is not None:
+            return True
+        if scope is None:
+            return False
+        return self._state.shared or self._state.has(scope)
+
+    def _need(self, model: str, prompt_tokens: int) -> tuple[float, bool]:
+        if not model:
+            return 0.0, False
+        need = self._cost.compute(model, prompt_tokens, 0) or 0.0
+        unpriced = self.on_unpriced == "raise" and self._cost.price(model) is None
+        return need, unpriced
+
+    def _reject(self, rej: Rejection, model: str, need: float) -> None:
+        self._count("budget_rejections")
+        if rej.kind == "unpriced":
+            raise UnpricedModel(model, rej.committed, rej.limit)
+        estimate = 0.0 if rej.kind == "exhausted" else need
+        raise BudgetExceeded(rej.committed, rej.limit, estimate, model)
+
+    def _admit(
+        self, scope: str | None, model: str, prompt_tokens: int, max_output: int | None
+    ) -> _Hold | None:
+        """Check a call against its budgets and hold its worst-case cost, as one
+        atomic step (across processes, with a shared state)."""
+        out = max_output if (self.budget_reserve_output and max_output) else 0
+        worst = (self._cost.compute(model, prompt_tokens, out) or 0.0) if model else 0.0
+        need, unpriced = self._need(model, prompt_tokens)
+        adm = self._state.admit(self._budget_scopes(scope), need, hold=worst, unpriced=unpriced)
+        if adm.rejection is not None:
+            self._reject(adm.rejection, model, need)
+        if adm.hold_id is None:
+            return None
+        return _Hold(self._state, adm.hold_id, adm.scopes, worst)
+
+    def _charge(self, scope: str | None, cost: float, hold: _Hold | None = None) -> None:
+        """Charge a billed call to its budgets (and drop its hold)."""
+        if hold is not None:
+            names: tuple[str, ...] = hold.scopes
+        elif not self._state.shared or self._budget_applies(scope):
+            names = tuple(self._budget_scopes(scope))
+        else:
+            names = ()
+        charges = {n: cost for n in names if n != GLOBAL or self.cost_tracking}
+        if hold is not None:
+            hold.settle(charges)
+        elif cost and charges:
+            try:
+                self._state.settle(charges)
+            except StateUnavailable as exc:
+                log.warning("%s", exc)
+
+    def _stream_budget_guard(
+        self, scope: str | None, model: str, est_cost: float, hold: _Hold | None = None
+    ) -> None:
+        """Raise if a stream's running cost no longer fits. The stream's own
+        hold is headroom it may use."""
+        rej = self._state.check(
+            self._budget_scopes(scope), est_cost, hold.hold_id if hold else None
+        )
+        if rej is not None:
             self._count("budget_rejections")
-            raise BudgetExceeded(spent, limit, 0.0, model)
-        if model and self.on_unpriced == "raise" and self._cost.price(model) is None:
-            self._count("budget_rejections")
-            raise UnpricedModel(model, spent, limit)
-        estimate = (self._cost.compute(model, prompt_tokens, 0) or 0.0) if model else 0.0
-        if spent + estimate > limit:
-            self._count("budget_rejections")
-            raise BudgetExceeded(spent, limit, estimate, model)
+            raise BudgetExceeded(rej.committed, rej.limit, est_cost, model)
+
+    # --- budget scopes and tool spend --------------------------------------
+
+    def _active_scope(self) -> str | None:
+        return self._scope_var.get()
+
+    @contextmanager
+    def scope(self, name: str) -> Iterator[None]:
+        """Run the calls inside this block under budget scope ``name`` (e.g. a
+        tenant id). Nestable and async-safe (backed by a ``ContextVar``)."""
+        token = self._scope_var.set(name)
+        try:
+            yield
+        finally:
+            self._scope_var.reset(token)
+
+    def set_budget(
+        self, scope: str, max_cost_usd: float, *, period: str | float | None = None
+    ) -> Parry:
+        """Cap spend for a named ``scope`` at ``max_cost_usd``.
+
+        ``period`` makes it a rolling budget that resets on its own: ``"minute"``,
+        ``"hour"``, ``"day"`` or a number of seconds. ``None`` never resets (until
+        ``reset_stats()``). Scope a call with ``with guard.scope(scope): ...``.
+        """
+        self._state.configure(scope, max_cost_usd, period_seconds(period))
+        return self
+
+    def remove_budget(self, scope: str) -> bool:
+        """Drop a scope's budget. Returns True if one was set."""
+        return self._state.remove(scope)
+
+    def budget_remaining(self, scope: str | None = None) -> float | None:
+        """Dollars left in ``scope`` this period, or ``None`` if it has no budget.
+        With no argument, uses the active scope."""
+        return self._state.available(self._resolve_scope(scope))
+
+    def _resolve_scope(self, scope: str | None) -> str | None:
+        return scope if scope is not None else self._active_scope()
+
+    def reserve_tool(self, amount: float, *, scope: str | None = None) -> ToolReservation:
+        """Set aside ``amount`` USD for a paid tool call that is about to run,
+        charging it against the budget so a concurrent call sees it as committed.
+        Settle the returned handle with the real cost, or release it to cancel.
+
+        Raises :class:`BudgetExceeded` if the reservation would not fit.
+        """
+        if amount < 0:
+            raise ValueError("tool cost must be >= 0")
+        if _state.disabled():
+            return ToolReservation(self, None, (), amount, open_=False)  # inert
+        scope = self._resolve_scope(scope)
+        adm = self._state.admit(
+            self._budget_scopes(scope), amount, hold=amount, exhausted_check=False
+        )
+        if adm.rejection is not None:
+            self._reject(adm.rejection, "tool", amount)
+        return ToolReservation(self, adm.hold_id, adm.scopes, amount)
+
+    def record_tool(self, amount: float, *, scope: str | None = None) -> None:
+        """Charge ``amount`` USD for a paid tool call that already ran, against
+        the budget. Raises :class:`BudgetExceeded` if it would not fit."""
+        if amount < 0:
+            raise ValueError("tool cost must be >= 0")
+        if _state.disabled():
+            return
+        scope = self._resolve_scope(scope)
+        adm = self._state.admit(
+            self._budget_scopes(scope), amount, charge=amount, exhausted_check=False
+        )
+        if adm.rejection is not None:
+            self._reject(adm.rejection, "tool", amount)
+        with self._lock:
+            self._tool_spend += amount
+
+    def _settle_tool(self, res: ToolReservation, actual: float) -> None:
+        charges = {n: actual for n in res._scopes}
+        if res._hold_id is not None:
+            self._state.settle(charges, release=res._hold_id)
+        elif actual and charges:
+            self._state.settle(charges)
+        with self._lock:
+            self._tool_spend += actual
 
     def record_usage(
         self,
@@ -759,8 +1406,12 @@ class Parry:
         estimated: bool = False,
     ) -> float:
         """Record a call made outside parry's hooks. Returns its cost in USD."""
+        if _state.disabled():
+            return 0.0
         self._count("requests")
-        return self._record(provider, model, int(input_tokens), int(output_tokens), estimated)
+        cost = self._record(provider, model, int(input_tokens), int(output_tokens), estimated)
+        self._charge(None, cost)
+        return cost
 
     # --- introspection -----------------------------------------------------
 
@@ -773,6 +1424,7 @@ class Parry:
         with self._lock:
             counts = dict(self._counts)
             saved = self._cost_saved
+            tool_spend = self._tool_spend
         totals = self._cost.totals()
         today = lifetime = None
         if self._store is not None and self._store.ok:
@@ -795,6 +1447,8 @@ class Parry:
             retries=counts["retries"],
             errors=counts["errors"],
             pii_redacted=counts["pii_redacted"],
+            coalesced=counts["coalesced"],
+            tool_cost_usd=tool_spend,
             unpriced_requests=totals["unpriced_requests"],
             estimated_requests=totals["estimated_requests"],
             by_model={k: dict(v) for k, v in self._cost.by_model().items()},
@@ -847,6 +1501,7 @@ class Parry:
 
     def __exit__(self, *exc: object) -> None:
         _state.context_guard.reset(self._context_tokens.pop())
+        self.flush()
 
     async def __aenter__(self) -> Parry:
         return self.__enter__()
@@ -907,6 +1562,9 @@ class Parry:
         detail: UsageDetail,
         tier: str,
         estimated: bool,
+        *,
+        scope: str | None = None,
+        latency_ms: float | None = None,
     ) -> float:
         if not self.cost_tracking:
             return (
@@ -942,7 +1600,17 @@ class Parry:
                 model,
             )
         if self._store is not None:
-            self._store.record(provider, model, detail.total_input, detail.output, cost, estimated)
+            self._store.record(
+                provider,
+                model,
+                detail.total_input,
+                detail.output,
+                cost,
+                estimated,
+                scope=scope,
+                tier=tier,
+                latency_ms=latency_ms,
+            )
         log.debug(
             "parry: %s:%s %d in (+%d cached) / %d out tokens, $%.6f%s [%s]",
             provider,
@@ -962,12 +1630,14 @@ class Parry:
         self._cache.set(key, blob, tokens, cost)
         if persist and self._store is not None:
             self._store.put(key, blob, tokens, cost, self.cache_ttl)
+        if persist and self._remote is not None:
+            self._remote.put(key, blob, tokens, cost, self.cache_ttl)
 
     def _pii_blocks_persist(self, call: _Call, blob: str) -> bool:
         """True when redaction is on and this entry (response or request) holds
         PII, so it stays in the in-memory cache but is kept out of SQLite."""
         redactor = self._redactor
-        if redactor is None or self._store is None:
+        if redactor is None or (self._store is None and self._remote is None):
             return False
         request = call.payload_json() or ""
         if redactor.detect(blob) or (request and redactor.detect(request)):
@@ -978,6 +1648,21 @@ class Parry:
             return True
         return False
 
+    def _join_flight(self, key: str) -> tuple[_Flight, bool]:
+        """The flight for ``key`` and whether the caller is its new leader."""
+        with self._flights_lock:
+            flight = self._flights.get(key)
+            if flight is not None:
+                return flight, False
+            flight = self._flights[key] = _Flight()
+            return flight, True
+
+    def _end_flight(self, key: str, flight: _Flight) -> None:
+        with self._flights_lock:
+            if self._flights.get(key) is flight:
+                del self._flights[key]
+        flight.done()
+
     def _rate_wait(self, call: _Call, waited_since: float | None) -> tuple[float, float | None]:
         return self._rate_wait_for(call.provider, call.model, call.tpm_tokens(), waited_since)
 
@@ -987,7 +1672,16 @@ class Parry:
         """Returns ``(seconds_to_sleep, waited_since)``; 0 means go."""
         if not self.rate_limit:
             return 0.0, waited_since
-        wait = self._limiter.try_acquire(provider, model, tokens)
+        if self._state.shared:
+            rule = self._limiter.limit_for(provider, model)
+            rpm, tpm = rule.get("requests_per_minute"), rule.get("tokens_per_minute")
+            wait = (
+                self._state.acquire(f"{provider}:{model}", rpm, tpm, rule.get("burst"), tokens)
+                if (rpm or tpm)
+                else 0.0
+            )
+        else:
+            wait = self._limiter.try_acquire(provider, model, tokens)
         if wait <= 0:
             return 0.0, waited_since
         now = time.monotonic()
@@ -1009,11 +1703,13 @@ class Parry:
         _, retry_after = self._retry.classify(exc)
         ring.penalize(key, retry_after)
 
-    def _retry_delay(self, exc: BaseException, attempt: int) -> float | None:
+    def _retry_delay(
+        self, exc: BaseException, attempt: int, cap: int | None = None
+    ) -> float | None:
         if not self.retry or isinstance(exc, ParryError) or not isinstance(exc, Exception):
             return None
         retryable, retry_after = self._retry.classify(exc)
-        if not retryable or attempt >= self._retry.max_attempts:
+        if not retryable or attempt >= (cap if cap is not None else self._retry.max_attempts):
             return None
         self._retry.note_retry()
         self._count("retries")
@@ -1032,7 +1728,7 @@ class Parry:
         kwargs: dict[str, Any],
         is_stream: bool = False,
     ) -> Any:
-        if args:  # SDK create() methods are keyword-only; leave odd calls alone
+        if args or _state.disabled():  # odd positional calls, or the kill switch
             return original(resource, *args, **kwargs)
         self._count("requests")
         _state.note_intercept()
@@ -1045,11 +1741,24 @@ class Parry:
             async_raw_parse=False,
             is_stream=is_stream,
         )
-        hit = call.lookup()
-        if hit is not _MISS:
-            return hit
-        call.check_budget()
-        attempt = 1
+        try:
+            hit = call.lookup()
+            if hit is not _MISS:
+                return hit
+            call.admit()
+            try:
+                result = self._send(call, original, resource, kwargs)
+            except BaseException:
+                call.release_hold()  # nothing was billed (or nothing we can see)
+                raise
+            return call.complete(result)
+        finally:
+            call.end_flight()
+
+    def _send(
+        self, call: _Call, original: Callable[..., Any], resource: Any, kwargs: dict[str, Any]
+    ) -> Any:
+        attempt, cap = 1, call.attempt_cap()
         while True:
             waited: float | None = None
             while True:
@@ -1059,17 +1768,15 @@ class Parry:
                 time.sleep(wait)
             key = call.apply_key()
             try:
-                result = original(resource, **kwargs)
-                break
+                return original(resource, **kwargs)
             except Exception as exc:
                 self._penalize_key(call.provider, key, exc)
-                delay = self._retry_delay(exc, attempt)
+                delay = self._retry_delay(exc, attempt, cap)
                 if delay is None:
                     self._count("errors")
                     raise
                 time.sleep(delay)
                 attempt += 1
-        return call.complete(result)
 
     async def _invoke_async(
         self,
@@ -1081,7 +1788,7 @@ class Parry:
         async_raw_parse: bool,
         is_stream: bool = False,
     ) -> Any:
-        if args:
+        if args or _state.disabled():
             result = original(resource, *args, **kwargs)
             return await result if inspect.isawaitable(result) else result
         self._count("requests")
@@ -1095,11 +1802,24 @@ class Parry:
             async_raw_parse=async_raw_parse,
             is_stream=is_stream,
         )
-        hit = call.lookup()
-        if hit is not _MISS:
-            return hit
-        call.check_budget()
-        attempt = 1
+        try:
+            hit = await call.lookup_async()
+            if hit is not _MISS:
+                return hit
+            call.admit()
+            try:
+                result = await self._send_async(call, original, resource, kwargs)
+            except BaseException:
+                call.release_hold()
+                raise
+            return await call.complete_async(result)
+        finally:
+            call.end_flight()
+
+    async def _send_async(
+        self, call: _Call, original: Callable[..., Any], resource: Any, kwargs: dict[str, Any]
+    ) -> Any:
+        attempt, cap = 1, call.attempt_cap()
         while True:
             waited: float | None = None
             while True:
@@ -1112,13 +1832,12 @@ class Parry:
                 result = original(resource, **kwargs)
                 if inspect.isawaitable(result):
                     result = await result
-                break
+                return result
             except Exception as exc:
                 self._penalize_key(call.provider, key, exc)
-                delay = self._retry_delay(exc, attempt)
+                delay = self._retry_delay(exc, attempt, cap)
                 if delay is None:
                     self._count("errors")
                     raise
                 await asyncio.sleep(delay)
                 attempt += 1
-        return await call.complete_async(result)

@@ -32,6 +32,7 @@ class MockState:
     prompt_tokens: int = PROMPT_TOKENS
     completion_tokens: int = COMPLETION_TOKENS
     reply: str | None = None
+    delay: float = 0.0  # seconds to sit on each request, to keep calls in flight
     lock: threading.Lock = field(default_factory=threading.Lock)
 
     def reset(self) -> None:
@@ -42,6 +43,7 @@ class MockState:
             self.prompt_tokens = PROMPT_TOKENS
             self.completion_tokens = COMPLETION_TOKENS
             self.reply = None
+            self.delay = 0.0
 
     def count(self, path: str | None = None) -> int:
         with self.lock:
@@ -86,13 +88,16 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("cache-control", "no-cache")
         self.send_header("connection", "close")
         self.end_headers()
-        for name, data in events:
-            chunk = ""
-            if name:
-                chunk += f"event: {name}\n"
-            chunk += f"data: {data if isinstance(data, str) else json.dumps(data)}\n\n"
-            self.wfile.write(chunk.encode())
-            self.wfile.flush()
+        try:
+            for name, data in events:
+                chunk = ""
+                if name:
+                    chunk += f"event: {name}\n"
+                chunk += f"data: {data if isinstance(data, str) else json.dumps(data)}\n\n"
+                self.wfile.write(chunk.encode())
+                self.wfile.flush()
+        except (ConnectionError, OSError):
+            pass  # client hung up mid-stream (e.g. a mid-stream budget abort)
         self.close_connection = True
 
     def do_POST(self) -> None:  # noqa: N802 - http.server API
@@ -103,6 +108,9 @@ class Handler(BaseHTTPRequestHandler):
             st.requests.append({"path": self.path, "body": body, "headers": dict(self.headers)})
             failure = st.failures.popleft() if st.failures else None
             retry_after = st.retry_after
+            delay = st.delay
+        if delay:
+            time.sleep(delay)
         if failure is not None:
             headers = {"retry-after": retry_after} if retry_after else {}
             if "messages" in self.path and "chat" not in self.path:
