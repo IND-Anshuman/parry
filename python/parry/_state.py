@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import threading
 from contextvars import ContextVar
 from typing import TYPE_CHECKING, Any
@@ -22,13 +23,29 @@ bypassed: ContextVar[bool] = ContextVar("parry_bypassed", default=False)
 
 CLIENT_ATTR = "_parry_guard"
 
+DISABLE_ENV = "PARRY_DISABLE"
+_TRUTHY = frozenset({"1", "true", "yes", "on"})
+
+
+def disabled() -> bool:
+    """True when the ``PARRY_DISABLE`` kill switch is set (``1``/``true``/``yes``/``on``).
+
+    Read on every call, so it also works when flipped at runtime. With it set,
+    every hook, callback and shim passes straight through to the SDK: no cache,
+    no rate limiting, no budget, no retries, no accounting. It exists so an
+    operator can take parry out of the request path without a code change.
+    """
+    value = os.environ.get(DISABLE_ENV)
+    return value is not None and value.strip().lower() in _TRUTHY
+
 
 def active_guard(resource: Any) -> Parry | None:
     """Resolve the guard for a call on an SDK resource.
 
-    Order: bypass → client bound with ``parry.wrap`` → ``with Parry():`` → ``install()``.
+    Order: kill switch → bypass → client bound with ``parry.wrap`` →
+    ``with Parry():`` → ``install()``.
     """
-    if bypassed.get():
+    if bypassed.get() or disabled():
         return None
     client = getattr(resource, "_client", None)
     bound = getattr(client, CLIENT_ATTR, None) if client is not None else None

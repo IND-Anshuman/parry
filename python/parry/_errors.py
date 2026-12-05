@@ -65,3 +65,13 @@ class RateLimited(ParryError):
         super().__init__(
             f"parry rate limit reached for {provider}:{model}; next slot in {retry_after:.3f}s"
         )
+
+
+class StateUnavailable(ParryError):
+    """Raised before a request when the shared state store (SQLite or Redis
+    behind ``Parry(state=...)``) can't be reached to admit it.
+
+    parry fails closed: without the store it can't tell whether the call fits a
+    shared budget or rate limit, so it doesn't send it. Bookkeeping *after* a
+    call (charging its cost) only logs a warning, since the call already ran.
+    """
