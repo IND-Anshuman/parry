@@ -184,12 +184,201 @@ def test_corrupt_database_falls_back_to_memory(mock, openai_client, tmp_path, ca
 
 def test_storage_ledger_schema(tmp_path, mock, openai_client):
     db = tmp_path / "ledger.db"
-    parry.install(storage=db)
+    guard = parry.install(storage=db)
     chat(openai_client)
     chat(openai_client, content="again")
+    guard.flush()  # writes are batched in the background; make them visible now
     rows = (
         sqlite3.connect(db)
         .execute("SELECT provider, model, input_tokens, output_tokens FROM ledger")
         .fetchall()
     )
     assert rows == [("openai", "gpt-4o", 10, 5), ("openai", "gpt-4o", 10, 5)]
+
+
+# --- coalescing identical in-flight misses -----------------------------------
+
+
+def _burst(openai_client, n: int) -> list:
+    from concurrent.futures import ThreadPoolExecutor
+
+    with ThreadPoolExecutor(max_workers=n) as pool:
+        return list(pool.map(lambda _: chat(openai_client, content="same"), range(n)))
+
+
+def test_concurrent_identical_misses_make_one_call(mock, openai_client):
+    guard = parry.install()
+    mock.state.delay = 0.3  # keep the leader in flight while the others arrive
+    results = _burst(openai_client, 8)
+    assert mock.count("/chat/completions") == 1
+    assert {r.choices[0].message.content for r in results} == {"echo: same"}
+    s = guard.stats
+    assert s.cache_misses == 1 and s.cache_hits == 7 and s.coalesced == 7
+    assert guard._flights == {}
+
+
+async def test_concurrent_identical_async_misses_make_one_call(mock, async_openai_client):
+    import asyncio
+
+    guard = parry.install()
+    mock.state.delay = 0.3
+
+    async def one():
+        return await async_openai_client.chat.completions.create(
+            model="gpt-4o", messages=[{"role": "user", "content": "same"}]
+        )
+
+    results = await asyncio.gather(*(one() for _ in range(8)))
+    assert mock.count("/chat/completions") == 1
+    assert len({r.id for r in results}) == 1
+    assert guard.stats.coalesced == 7
+
+
+def test_failed_leader_lets_followers_go_ahead(mock, openai_client):
+    from concurrent.futures import ThreadPoolExecutor
+
+    import openai
+
+    guard = parry.install(retry=False)
+    mock.state.delay = 0.3
+    mock.state.failures.append(400)  # only the leader's request fails
+
+    def one(_):
+        try:
+            return chat(openai_client, content="same").choices[0].message.content
+        except openai.BadRequestError:
+            return "error"
+
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        results = list(pool.map(one, range(4)))
+    assert results.count("error") == 1
+    assert results.count("echo: same") == 3
+    assert guard._flights == {}
+
+
+def test_coalescing_can_be_disabled(mock, openai_client):
+    parry.install(coalesce=False)
+    mock.state.delay = 0.3
+    _burst(openai_client, 4)
+    assert mock.count("/chat/completions") == 4
+
+
+# --- write-behind storage ----------------------------------------------------
+
+
+def test_storage_writes_reach_other_readers_without_flush(tmp_path, mock, openai_client):
+    db = tmp_path / "wb.db"
+    parry.install(storage=db)
+    chat(openai_client)
+    deadline = time.monotonic() + 3.0
+    rows = 0
+    while time.monotonic() < deadline:
+        (rows,) = sqlite3.connect(db).execute("SELECT COUNT(*) FROM ledger").fetchone()
+        if rows:
+            break
+        time.sleep(0.02)
+    assert rows == 1  # the background writer committed it on its own
+
+
+def test_storage_reads_its_own_queued_writes(tmp_path, mock, openai_client):
+    db = tmp_path / "ryw.db"
+    guard = parry.install(storage=db)
+    chat(openai_client)
+    guard._cache.clear()  # force the lookup down to the (possibly queued) store
+    chat(openai_client)
+    assert mock.count() == 1
+    assert guard.stats.lifetime_cost_usd == pytest.approx(10 * 2.5e-6 + 5 * 1e-5)
+
+
+def test_storage_close_flushes_queued_writes(tmp_path):
+    from parry._storage import SQLiteStore
+
+    db = tmp_path / "close.db"
+    store = SQLiteStore(db, write_behind=True, flush_interval=60.0)
+    for _ in range(10):
+        store.record("openai", "gpt-4o", 1, 1, 0.001, False)
+        store.put("k", "v", 1, 0.001, None)
+    store.close()
+    store.close()  # idempotent
+    (rows,) = sqlite3.connect(db).execute("SELECT COUNT(*) FROM ledger").fetchone()
+    assert rows == 10
+    assert SQLiteStore(db).get("k") == ("v", 1, 0.001)
+
+
+# --- memory bound --------------------------------------------------------------
+
+
+def test_cache_is_bounded_by_bytes():
+    cache = Cache(max_entries=1000, ttl_seconds=None, max_bytes=64 * 1024)
+    assert cache.max_bytes == 64 * 1024
+    for i in range(100):
+        cache.set(f"k{i}", "x" * 10 * 1024)
+    assert 1 <= len(cache) <= 6  # 1000 entries would allow ~10 MiB
+    with pytest.raises(ValueError):
+        Cache(max_bytes=0)
+    assert Cache(max_bytes=None).max_bytes is None
+
+
+def test_guard_passes_memory_bound_to_cache():
+    assert Parry()._cache.max_bytes == 256 * 1024 * 1024
+    assert Parry(cache_max_bytes=None)._cache.max_bytes is None
+    with pytest.raises(ValueError):
+        Parry(cache_max_bytes=0)
+
+
+# --- ledger detail -----------------------------------------------------------------
+
+
+def test_ledger_records_scope_tier_hits_and_latency(tmp_path, mock, openai_client):
+    from parry._storage import SQLiteStore
+
+    db = tmp_path / "ledger.db"
+    guard = parry.install(storage=db)
+    with guard.scope("acme"):
+        chat(openai_client)
+        chat(openai_client)  # cache hit
+    chat(openai_client, content="unscoped")
+    guard.flush()
+    store = SQLiteStore(db)
+    assert store.spend().requests == 2  # hits are not billed requests
+    ((scope, acme),) = store.spend_by_scope()
+    assert scope == "acme" and acme.requests == 1
+    cache = store.cache_summary()
+    assert cache.hits == 1 and cache.saved_usd == pytest.approx(10 * 2.5e-6 + 5 * 1e-5)
+    tier, latency = (
+        sqlite3.connect(db)
+        .execute("SELECT tier, latency_ms FROM ledger WHERE cached = 0 AND scope = 'acme'")
+        .fetchone()
+    )
+    assert tier == "standard" and latency > 0
+
+
+def test_old_ledger_is_upgraded_in_place(tmp_path):
+    from parry._storage import SQLiteStore
+
+    db = tmp_path / "old.db"
+    conn = sqlite3.connect(db)
+    conn.execute(
+        "CREATE TABLE ledger (ts REAL NOT NULL, provider TEXT NOT NULL, model TEXT NOT NULL,"
+        " input_tokens INTEGER NOT NULL, output_tokens INTEGER NOT NULL, cost_usd REAL,"
+        " estimated INTEGER NOT NULL DEFAULT 0)"
+    )
+    conn.execute("INSERT INTO ledger VALUES (1.0, 'openai', 'gpt-4o', 10, 5, 0.01, 0)")
+    conn.commit()
+    conn.close()
+    store = SQLiteStore(db)
+    assert store.spend().requests == 1 and store.spend().cost_usd == pytest.approx(0.01)
+    store.record("openai", "gpt-4o", 1, 1, 0.02, False, scope="t")
+    assert store.spend_by_scope()[0][0] == "t"
+
+
+def test_cache_partition_by_scope(mock, openai_client):
+    guard = parry.install(cache_partition="scope")
+    with guard.scope("a"):
+        chat(openai_client)
+        chat(openai_client)
+    with guard.scope("b"):
+        chat(openai_client)  # same prompt, other tenant: not shared
+    assert mock.count() == 2
+    with pytest.raises(ValueError):
+        Parry(cache_partition="tenant")
