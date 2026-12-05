@@ -18,6 +18,10 @@ use crate::tokenize::{NormalizeError, normalize_json};
 pub const DEFAULT_MAX_ENTRIES: u64 = 10_000;
 /// Default time-to-live in seconds.
 pub const DEFAULT_TTL_SECONDS: f64 = 3600.0;
+/// Default memory bound: 256 MiB of keys and values.
+pub const DEFAULT_MAX_BYTES: u64 = 256 * 1024 * 1024;
+/// Rough per-entry bookkeeping cost (Arc, Entry, moka node), counted in weights.
+const ENTRY_OVERHEAD: u64 = 96;
 
 #[derive(Debug)]
 struct Entry {
@@ -44,12 +48,33 @@ pub struct ResponseCache {
     // f64 stored as bits so it can be updated atomically.
     cost_saved_bits: AtomicU64,
     max_entries: u64,
+    max_bytes: Option<u64>,
     ttl: Option<Duration>,
 }
 
 impl ResponseCache {
-    pub fn new(max_entries: u64, ttl: Option<Duration>) -> Self {
-        let mut builder = moka::sync::Cache::builder().max_capacity(max_entries);
+    /// A cache bounded by `max_entries` and, if given, by `max_bytes` of keys
+    /// and values.
+    ///
+    /// Both bounds hold with a single moka weigher: an entry weighs its size in
+    /// bytes, but never less than `max_bytes / max_entries`. Total weight is
+    /// capped at `max_bytes`, so the byte bound holds, and since no entry weighs
+    /// less than that floor, at most `max_entries` fit. Small responses therefore
+    /// behave exactly like the plain entry bound; large ones count what they cost.
+    pub fn new(max_entries: u64, ttl: Option<Duration>, max_bytes: Option<u64>) -> Self {
+        let mut builder = moka::sync::Cache::builder();
+        builder = match max_bytes {
+            None => builder.max_capacity(max_entries),
+            Some(bytes) => {
+                let floor = (bytes / max_entries.max(1)).max(1);
+                builder.max_capacity(bytes).weigher(
+                    move |key: &String, entry: &Arc<Entry>| -> u32 {
+                        let size = key.len() as u64 + entry.value.len() as u64 + ENTRY_OVERHEAD;
+                        u32::try_from(size.max(floor)).unwrap_or(u32::MAX)
+                    },
+                )
+            }
+        };
         if let Some(ttl) = ttl {
             builder = builder.time_to_live(ttl);
         }
@@ -60,6 +85,7 @@ impl ResponseCache {
             tokens_saved: AtomicU64::new(0),
             cost_saved_bits: AtomicU64::new(0f64.to_bits()),
             max_entries,
+            max_bytes,
             ttl,
         }
     }
@@ -161,11 +187,20 @@ pub struct PyCache {
 #[pymethods]
 impl PyCache {
     #[new]
-    #[pyo3(signature = (max_entries = DEFAULT_MAX_ENTRIES, ttl_seconds = Some(DEFAULT_TTL_SECONDS)))]
-    fn new(max_entries: u64, ttl_seconds: Option<f64>) -> PyResult<Self> {
+    #[pyo3(signature = (
+        max_entries = DEFAULT_MAX_ENTRIES,
+        ttl_seconds = Some(DEFAULT_TTL_SECONDS),
+        max_bytes = Some(DEFAULT_MAX_BYTES),
+    ))]
+    fn new(max_entries: u64, ttl_seconds: Option<f64>, max_bytes: Option<u64>) -> PyResult<Self> {
         if max_entries == 0 {
             return Err(PyValueError::new_err(
                 "max_entries must be at least 1; pass cache=False to disable caching",
+            ));
+        }
+        if max_bytes == Some(0) {
+            return Err(PyValueError::new_err(
+                "max_bytes must be positive; pass None for no memory bound",
             ));
         }
         let ttl = match ttl_seconds {
@@ -178,7 +213,7 @@ impl PyCache {
             }
         };
         Ok(Self {
-            inner: ResponseCache::new(max_entries, ttl),
+            inner: ResponseCache::new(max_entries, ttl, max_bytes),
         })
     }
 
@@ -243,6 +278,11 @@ impl PyCache {
     #[getter]
     fn max_entries(&self) -> u64 {
         self.inner.max_entries
+    }
+
+    #[getter]
+    fn max_bytes(&self) -> Option<u64> {
+        self.inner.max_bytes
     }
 
     #[getter]
@@ -322,7 +362,7 @@ mod tests {
 
     #[test]
     fn hit_and_miss_accounting() {
-        let cache = ResponseCache::new(10, None);
+        let cache = ResponseCache::new(10, None, None);
         assert!(cache.lookup("k").is_none());
         cache.insert("k".into(), "v".into(), 42, 0.5);
         let (v, tokens, cost) = cache.lookup("k").unwrap();
@@ -336,7 +376,7 @@ mod tests {
 
     #[test]
     fn capacity_is_bounded() {
-        let cache = ResponseCache::new(5, None);
+        let cache = ResponseCache::new(5, None, None);
         for i in 0..100 {
             cache.insert(format!("k{i}"), "v".into(), 0, 0.0);
         }
@@ -344,8 +384,38 @@ mod tests {
     }
 
     #[test]
+    fn entry_bound_still_holds_with_a_byte_bound() {
+        let cache = ResponseCache::new(5, None, Some(1_000_000));
+        for i in 0..100 {
+            cache.insert(format!("k{i}"), "v".into(), 0, 0.0);
+        }
+        assert!(cache.len() <= 5, "len = {}", cache.len());
+    }
+
+    #[test]
+    fn large_values_are_bounded_by_bytes() {
+        // 10 KiB values, 64 KiB budget: entry count alone (1000) would allow
+        // ~10 MiB, the byte bound allows at most six.
+        let cache = ResponseCache::new(1000, None, Some(64 * 1024));
+        let value = "x".repeat(10 * 1024);
+        for i in 0..100 {
+            cache.insert(format!("k{i}"), value.clone(), 0, 0.0);
+        }
+        assert!(cache.len() <= 6, "len = {}", cache.len());
+        assert!(cache.len() >= 1);
+    }
+
+    #[test]
+    fn value_larger_than_the_budget_is_not_kept() {
+        let cache = ResponseCache::new(10, None, Some(1024));
+        cache.insert("big".into(), "x".repeat(4096), 0, 0.0);
+        cache.inner.run_pending_tasks();
+        assert!(!cache.contains("big"));
+    }
+
+    #[test]
     fn entries_expire() {
-        let cache = ResponseCache::new(10, Some(Duration::from_millis(50)));
+        let cache = ResponseCache::new(10, Some(Duration::from_millis(50)), None);
         cache.insert("k".into(), "v".into(), 0, 0.0);
         assert!(cache.contains("k"));
         std::thread::sleep(Duration::from_millis(120));

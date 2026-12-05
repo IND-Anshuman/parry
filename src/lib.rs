@@ -24,5 +24,6 @@ fn _parry_native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add("__version__", env!("CARGO_PKG_VERSION"))?;
     m.add("DEFAULT_MAX_ENTRIES", cache::DEFAULT_MAX_ENTRIES)?;
     m.add("DEFAULT_TTL_SECONDS", cache::DEFAULT_TTL_SECONDS)?;
+    m.add("DEFAULT_MAX_BYTES", cache::DEFAULT_MAX_BYTES)?;
     Ok(())
 }
