@@ -4,7 +4,7 @@ build-backend = "maturin"
 
 [project]
 name = "llm-parry"
-version = "0.5.0"
+version = "1.0.0"
 description = "Zero-config rate limiting, caching, and cost control for LLM calls."
 readme = "README.md"
 license = "MIT"
@@ -13,7 +13,7 @@ authors = [{ name = "Anshuman Singh" }]
 requires-python = ">=3.10"
 keywords = ["llm", "openai", "anthropic", "rate-limit", "cache", "cost", "langchain", "llamaindex"]
 classifiers = [
-    "Development Status :: 3 - Alpha",
+    "Development Status :: 5 - Production/Stable",
     "Intended Audience :: Developers",
     "Operating System :: OS Independent",
     "Programming Language :: Python :: 3",
