@@ -41,13 +41,18 @@ installed. Calling it with options creates and installs a new guard.
 | `cache` | `True` | serve identical requests from the cache |
 | `cache_ttl` | `3600` | seconds an entry lives; `None` = until evicted by size |
 | `cache_size` | `10_000` | maximum entries. The cache is **always** bounded; `None`/`0` is rejected |
+| `cache_max_bytes` | `256 MiB` | memory bound for the in-memory cache (keys + values); `None` = entry bound only |
+| `coalesce` | `True` | identical requests that miss at the same time wait for one provider call |
+| `state` | `None` | where budgets and rate limits live: in process (default), `"sqlite:///path.db"` or `"redis://host:6379/0"` to share them across processes. See [below](#sharing-budgets-and-rate-limits-across-processes) |
+| `budget_period` | `None` | make `max_cost_usd` a rolling budget: `"minute"`, `"hour"`, `"day"` or seconds |
+| `cache_partition` | `None` | `"scope"`: tenants (budget scopes) never share cache entries |
 | `rate_limit` | `True` | apply per-model token buckets |
 | `on_rate_limit` | `"wait"` | `"wait"`: sleep until a slot frees; `"raise"`: raise `parry.RateLimited` immediately |
 | `max_wait` | `60.0` | in `"wait"` mode, give up and raise `RateLimited` after this many seconds |
 | `cost_tracking` | `True` | record spend per model |
 | `max_cost_usd` | `None` | hard budget for this guard's session |
 | `retry` | `True` | retry transient failures |
-| `max_attempts` | `3` | total attempts, including the first |
+| `max_attempts` | `3` | total HTTP attempts, including the first **and the SDK's own retries** (see [Retry](#retry)) |
 | `retry_base_delay` | `0.5` | first backoff delay in seconds (doubles each attempt, ±50% jitter) |
 | `retry_max_delay` | `30.0` | cap for any single delay, including server `Retry-After` values |
 | `storage` | `None` | path to a SQLite file for a persistent cache and spend ledger |
@@ -147,8 +152,87 @@ estimates the prompt's input cost with tiktoken and refuses the call if
 `parry.BudgetExceeded`. Cache hits are free and are always served.
 
 The budget covers the guard's session. `guard.reset_stats()` restarts it.
-Concurrent threads can each have one call in flight when the line is
-crossed, so the limit can be overshot by that much.
+
+**Concurrent calls can't share one headroom.** Each admitted call *holds* its
+worst-case cost — the prompt estimate plus `max_tokens` of output (or
+`max_completion_tokens` / `max_output_tokens`) — against both its scope budget
+and `max_cost_usd` until the call is accounted. The check and the hold are one
+atomic step, so fifty threads (or asyncio tasks) can't all pass on the same
+remaining dollars. The hold is released when the call is billed, when it fails,
+and when an abandoned stream is garbage-collected. A call with no `max_tokens`
+holds only its prompt estimate; a stream's hold grows with its output.
+
+Admission itself is unchanged: a call is let in when its *prompt* fits, so a
+lone call with a generous `max_tokens` still runs exactly as before. Holds only
+change what concurrent calls see. `BudgetExceeded.spent_usd` includes what
+in-flight calls hold. To hold only the prompt estimate (looser: concurrent
+calls can then overshoot by their output), set
+`guard.budget_reserve_output = False`.
+
+### Per-tenant budgets that reset on their own
+
+`max_cost_usd` is one cap for the whole guard. For a multi-tenant app you want a
+cap *per* tenant, and often one that resets every day or hour by itself:
+
+```python
+guard.set_budget("acme", 50.0, period="day")     # $50/day for this tenant
+guard.set_budget("globex", 5.0, period="hour")   # $5/hour for that one
+guard.set_budget("trial-user", 0.25)             # a one-off cap, no reset
+
+with guard.scope("acme"):            # calls in here count against "acme"
+    client.chat.completions.create(...)
+
+guard.budget_remaining("acme")       # dollars left in the current window
+guard.remove_budget("trial-user")    # drop a scope's cap
+```
+
+A scope's budget is checked **and** the guard-wide `max_cost_usd` is checked —
+a call must fit both. Calls made with no active scope are subject only to
+`max_cost_usd`. `period` is `"minute"`, `"hour"`, `"day"` or a number of
+seconds; the window resets automatically the first time a call lands after it
+elapses (it uses a monotonic clock, so a system-clock change can't skip or
+reopen a window). `guard.scope(...)` is backed by a `ContextVar`, so it is
+nestable and safe across threads and async tasks.
+
+### Stopping a runaway stream mid-generation
+
+The pre-call budget check can't see a stream that starts cheap and then runs
+away. parry also checks the budget **during** a stream: as output accumulates it
+estimates the spend and raises `parry.BudgetExceeded` from the iterator the
+moment the limit is crossed, so a loop that is printing tokens stops there
+instead of after the whole (billable) response arrives. parry also closes the
+HTTP response at that point, so the provider stops generating — and billing —
+output nobody will read. It applies to any guard with a budget (`max_cost_usd`
+or a scope). Turn it off with `guard.enforce_stream_budget = False`.
+
+The running estimate tokenizes only the text added since the last check, so it
+stays cheap on very long streams; it errs a few percent high, the safe
+direction for a budget.
+
+### Charging paid tools against the budget
+
+Agents spend money on more than model calls — a web search or a code-execution
+tool has a price too. Count it against the same budget:
+
+```python
+guard.record_tool(0.004)                      # a tool that already ran
+guard.record_tool(0.01, scope="acme")         # against a tenant's budget
+
+# or reserve before, settle after (so a concurrent call sees it as committed):
+res = guard.reserve_tool(0.05, scope="acme")
+try:
+    price = run_paid_tool()
+    res.settle(price)                          # the real cost
+except Exception:
+    res.release()                              # cancel, charge nothing
+
+with guard.reserve_tool(0.05):                 # context manager: settles the
+    run_paid_tool()                            # reserved amount, releases on error
+```
+
+Tool spend counts toward both the scope budget and `max_cost_usd`, and shows up
+as `stats.tool_cost_usd`. `reserve_tool` / `record_tool` raise `BudgetExceeded`
+if the charge wouldn't fit.
 
 ## Retry
 
@@ -158,11 +242,24 @@ It waits `retry_base_delay × 2^(attempt-1)` with equal jitter, capped at
 `retry_max_delay`. When the server sends `retry-after-ms` or `retry-after`,
 that value is used instead, capped at the same limit.
 
-**SDK retries stack with parry's.** The OpenAI and Anthropic SDKs retry twice
-by default (`max_retries=2`). With parry on top, one request can be tried
-`3 × (2 + 1) = 9` times in the worst case. To let parry be the only retry
-layer, create clients with `max_retries=0`. To keep the SDK's retries and
-turn parry's off, set `retry=False`.
+**SDK retries never multiply with parry's.** The OpenAI and Anthropic SDKs
+(and the OpenAI-shaped groq / together SDKs) retry twice by default
+(`max_retries=2`), inside each of parry's attempts. `max_attempts` is therefore
+a cap on **total HTTP attempts**: parry makes `max(max_attempts, max_retries + 1)
+// (max_retries + 1)` attempts of its own (at least one). With the defaults
+that is one parry attempt of up to three SDK tries — 3 requests, not
+`3 × 3 = 9` — and a client's own `max_retries` is never cut short.
+
+| Client `max_retries` | `max_attempts` | Requests at most |
+|---|---|---|
+| `0` | `3` | 3 (parry retries) |
+| `2` (SDK default) | `3` | 3 (the SDK retries) |
+| `2` | `6` | 6 (2 parry × 3 SDK) |
+| `5` | `3` | 6 (the SDK's setting wins) |
+
+To let parry own every retry (consistent policy, key rotation on each 429,
+counted in `stats.retries`), create clients with `max_retries=0`. To keep only
+the SDK's retries, set `retry=False`.
 
 ## Caching
 
@@ -187,6 +284,81 @@ Anthropic `pause_turn` responses.
 When a text-only stream runs to completion, parry rebuilds the full response
 and caches it, so the next identical **non-streaming** call is a hit.
 
+**Identical concurrent misses make one call.** When several identical requests
+miss at the same time — a burst of users asking the same thing, or a fan-out
+that repeats a prompt — the first is sent and the others wait for its response,
+then are served from the cache (`stats.coalesced` counts them). If that call
+fails or its response can't be cached, the waiters go ahead on their own, so a
+failure is never serialised behind another. Works across threads and asyncio
+tasks; turn it off with `Parry(coalesce=False)`.
+
+**Memory is bounded twice.** `cache_size` caps the number of entries and
+`cache_max_bytes` (256 MiB by default) caps their total size, so a run of very
+large responses can't use gigabytes. Small responses only ever meet the entry
+limit.
+
+## Sharing budgets and rate limits across processes
+
+A web app runs several workers, often on several hosts. With in-process state
+each one has its own `max_cost_usd`, tenant budgets and 500-RPM bucket, so the
+real limits are multiplied by the worker count. Point every guard at one store
+instead:
+
+```python
+# every process on one host
+parry.install(state="sqlite:///var/lib/myapp/parry-state.db", max_cost_usd=50,
+              budget_period="day")
+
+# every process on every host  (pip install "llm-parry[redis]")
+parry.install(state="redis://redis.internal:6379/0", max_cost_usd=50,
+              budget_period="day")
+```
+
+With a shared `state`:
+
+- **Budgets are shared.** `max_cost_usd`, every `set_budget(...)` scope and
+  paid-tool spend count calls from all processes. Checking a call and holding
+  its worst-case cost is one atomic step in the store (one SQLite
+  `BEGIN IMMEDIATE` transaction, or one Redis Lua script), so workers can't
+  overshoot together.
+- **Rate limits are shared.** Each `provider:model` has one bucket (GCRA, the
+  same rules as the in-process limiter) for every process. Rules still come
+  from each process's `set_rate_limit(...)` calls, so configure them the same
+  way everywhere.
+- **Spend survives restarts.** Re-running `set_budget(...)` at startup updates
+  the limit and keeps what was spent. `reset_stats()` only resets this
+  process's counters; `guard.reset_budgets()` zeroes every budget for every
+  process.
+- **Windows align to UTC.** `budget_period="day"` (or a scope's `period=`)
+  resets at 00:00 UTC, so every process agrees when a window starts.
+- **Crashed workers don't pin budget.** A call's hold is a lease that expires
+  after 15 minutes if it is never settled.
+- **The store must be reachable.** If it isn't, the call is refused with
+  `parry.StateUnavailable` before anything is sent (fail closed). Charging a
+  call that already ran only logs a warning.
+
+Each guarded call costs a few store round trips (admit, rate-limit slot,
+settle): well under a millisecond with SQLite on local disk, about one network
+round trip each with Redis. Unscoped calls on a guard with no `max_cost_usd`
+skip the budget round trips entirely. SQLite needs a local disk (its locking
+is unreliable on network file systems); use Redis for several hosts. Keys in
+Redis share the `{parry}:` hash tag, so it also works on Redis Cluster; give
+each application its own prefix with `RedisState(client, prefix="{myapp}:")`.
+
+The response cache is separate. `storage="parry.db"` shares it between
+processes on one host; `guard.set_cache("redis", url=...)` shares it across
+hosts. A Redis cache outage is a cache miss, never an error.
+
+### Per-tenant cache isolation
+
+Identical requests share a cache entry across scopes by default. For a
+multi-tenant app that must keep tenants fully apart (no shared answers, and no
+timing side channel), partition the cache by scope:
+
+```python
+parry.install(cache_partition="scope")
+```
+
 ## Persistence
 
 ```python
@@ -199,6 +371,14 @@ The SQLite file holds cache entries (with their TTL) and one ledger row per
 call. `guard.stats.today_cost_usd` and `lifetime_cost_usd` come from it. Run
 `parry stats --db parry.db` for a report.
 
+Writes are **batched in the background** so a call never waits on a disk
+commit: cache entries and ledger rows are queued and committed together about
+every 50 ms (WAL mode, `synchronous=NORMAL`). The guard always reads its own
+writes. Other processes — `parry stats --db`, the dashboard — see them within
+that interval; everything queued is flushed at interpreter exit, on
+`parry.uninstall()` and when a `with guard:` block ends. Call `guard.flush()`
+when another process must see them immediately.
+
 ## Stats
 
 ```python
@@ -206,7 +386,7 @@ s = guard.stats          # or parry.stats() for the active guard
 s.cache_hits, s.cache_misses, s.cache_hit_rate, s.tokens_cached, s.cost_saved_usd
 s.total_cost_usd, s.input_tokens, s.output_tokens, s.by_model
 s.requests_blocked, s.rate_limit_rejections, s.budget_rejections, s.retries, s.errors
-s.unpriced_requests, s.estimated_requests, s.today_cost_usd, s.lifetime_cost_usd
+s.unpriced_requests, s.estimated_requests, s.tool_cost_usd, s.today_cost_usd, s.lifetime_cost_usd
 print(s.summary())
 ```
 
@@ -257,6 +437,14 @@ never logged at any level.
 logging.getLogger("parry").setLevel(logging.DEBUG)
 ```
 
+## Kill switch
+
+Set `PARRY_DISABLE=1` (or `true` / `yes` / `on`) to take parry out of the
+request path without a code change: every hooked SDK call, wrapped client,
+framework callback and the LiteLLM shim pass straight through — no cache, rate
+limits, budgets, retries or accounting. It is read on every call, so flipping
+it at runtime works too, and `install()` logs a warning while it is set.
+
 ## Failure modes
 
 | Situation | What parry does |
@@ -265,6 +453,8 @@ logging.getLogger("parry").setLevel(logging.DEBUG)
 | Rate limit exhausted | `"wait"`: sleeps, then raises `parry.RateLimited` after `max_wait`. `"raise"`: raises at once |
 | Budget reached | raises `parry.BudgetExceeded` before sending |
 | SQLite file corrupt, locked or read-only | logs a warning and continues in memory |
+| Shared `state` store unreachable | refuses the call with `parry.StateUnavailable` before sending it |
+| Redis cache unreachable | logs one warning; treats lookups as misses |
 | Cached entry no longer matches the SDK's types (after an SDK upgrade) | drops the entry and treats the call as a miss |
 | Request contains something that can't be hashed | skips the cache for that call; everything else still applies |
 | parry's own bookkeeping raises | logs a warning; your response is still returned |

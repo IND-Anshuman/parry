@@ -101,10 +101,10 @@ r = client.chat.completions.create(model="gpt-4o", messages=msgs)
 
 ## When NOT to use parry
 
-- **Multi-process or multi-host deployments.** The cache and rate limiter
-  live in one process. Use a shared cache and an API gateway instead.
-- **High-concurrency distributed systems.** Limits are per process, not
-  coordinated across replicas.
+- **As a full API gateway.** parry runs inside your process. It can share
+  budgets, rate limits and the cache across workers and hosts
+  (`state="redis://..."`, `set_cache("redis", ...)`), but it doesn't do
+  request routing, fallbacks between providers or central key management.
 - **When you need sampled outputs to vary.** Identical requests return the
   same cached answer even at `temperature=1`. Turn caching off with
   `parry.install(cache=False)` or `with parry.bypass():`.
@@ -126,6 +126,8 @@ guard = Parry(
     max_wait=60.0,           # longest parry will wait for a rate-limit slot
     max_attempts=3,          # total attempts per request, including the first
     storage="parry.db",      # optional SQLite persistence (cache + ledger)
+    state=None,              # "sqlite:///x.db" / "redis://..." to share budgets
+                             # and rate limits across processes and hosts
 )
 guard.set_rate_limit("gpt-4o", requests_per_minute=60)
 guard.set_rate_limit("gpt-4o-mini", requests_per_minute=500, tokens_per_minute=200_000)
