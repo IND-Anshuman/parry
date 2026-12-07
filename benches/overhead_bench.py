@@ -22,7 +22,10 @@ import sys
 import time
 from pathlib import Path
 
-import httpx
+try:  # openai 3.x moved to httpx2; older releases use httpx
+    import httpx2 as httpx
+except ImportError:
+    import httpx
 import openai
 
 import parry
