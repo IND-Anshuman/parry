@@ -176,3 +176,103 @@ def test_guards_share_a_budget_through_redis(redis_state, openai_client):
     other.wrap(openai_client)
     with pytest.raises(BudgetExceeded):
         chat(openai_client, content="again")
+
+
+@needs_redis
+def test_redis_expired_hold_is_not_counted(redis_state):
+    import time
+
+    st = redis_state()
+    st.hold_ttl = 1.0
+    st.configure("t", 1.0, None)
+    st.admit(["t"], 0.0, hold=0.9)  # a worker that crashes, never settling
+    assert st.available("t") == pytest.approx(0.1)
+    time.sleep(1.3)
+    assert st.available("t") == pytest.approx(1.0)
+
+
+@needs_redis
+def test_redis_configure_keeps_spend_and_remove_drops_it(redis_state):
+    st = redis_state()
+    st.configure("t", 1.0, 86400.0)
+    st.settle({"t": 0.7})
+    redis_state().configure("t", 2.0, 86400.0)  # a restarting worker
+    assert st.status("t") == (2.0, pytest.approx(0.7), 0.0)
+    assert st.remove("t") and st.status("t") is None
+    assert not st.remove("t")
+
+
+@needs_redis
+def test_redis_token_bucket_refusal_burns_no_request_slot(redis_state):
+    st = redis_state()
+    # 2 requests/min (burst 2) and 100 tokens/min on one key.
+    assert st.acquire("k", 2, 100, None, 100) == 0.0  # 1st request slot, every token
+    assert st.acquire("k", 2, 100, None, 50) > 0  # tokens empty: refused
+    # The refusal must not have taken the 2nd request slot...
+    assert st.acquire("k", 2, None, None, 0) == 0.0
+    # ...and now both are used.
+    assert st.acquire("k", 2, None, None, 0) > 0
+
+
+@needs_redis
+def test_redis_concurrent_calls_cannot_overshoot(redis_state, mock, openai_client):
+    from concurrent.futures import ThreadPoolExecutor
+
+    from parry import BudgetExceeded
+
+    guard = parry.install(cache=False, state=redis_state(), max_cost_usd=0.02)
+    guard.set_pricing("gpt-4o", input_per_million=0.0, output_per_million=1000.0)
+    mock.state.delay = 0.3
+
+    def one(i):
+        try:
+            chat(openai_client, content=f"q{i}", max_tokens=5)
+            return True
+        except BudgetExceeded:
+            return False
+
+    with ThreadPoolExecutor(10) as pool:
+        results = list(pool.map(one, range(10)))
+    assert results.count(True) == 4
+    assert mock.count("/chat/completions") == 4
+
+
+@needs_redis
+def test_redis_processes_cannot_overshoot(redis_state, tmp_path, mock):
+    import json
+    import subprocess
+    import sys
+    from pathlib import Path
+
+    from test_shared_state import _WORKER
+
+    state = redis_state()
+    script = tmp_path / "worker.py"
+    # Same worker as the SQLite test, pointed at Redis under this test's prefix.
+    script.write_text(
+        _WORKER.replace(
+            "guard = parry.install(cache=False, state=state,",
+            "import redis\n"
+            "state = parry.RedisState(redis.Redis.from_url(state), prefix=sys.argv[3])\n"
+            "guard = parry.install(cache=False, state=state,",
+        )
+    )
+    mock.state.delay = 0.3
+    env = {**os.environ, "PYTHONPATH": str(Path(__file__).parent)}
+    procs = [
+        subprocess.Popen(
+            [sys.executable, str(script), mock.url, REDIS_URL, state.prefix],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            env=env,
+        )
+        for _ in range(3)
+    ]
+    succeeded = 0
+    for p in procs:
+        out, err = p.communicate(timeout=120)
+        assert p.returncode == 0, err
+        succeeded += json.loads(out.strip().splitlines()[-1])
+    assert succeeded == 4
+    assert mock.count("/chat/completions") == 4
