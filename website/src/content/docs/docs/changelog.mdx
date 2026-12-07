@@ -5,6 +5,60 @@ description: Release history for parry.
 
 import { Badge } from '@astrojs/starlight/components';
 
+## 1.0.0 <Badge text="2026-12-07" variant="tip" />
+
+First stable release: the public API now follows Semantic Versioning. Holding
+the line under real load. See
+[CHANGELOG.md](https://github.com/IND-Anshuman/parry/blob/main/CHANGELOG.md) for
+the full list.
+
+**Multi-process and multi-host**
+- Shared state (`Parry(state="sqlite:///path.db")` or `state="redis://..."`):
+  `max_cost_usd`, scope budgets, tool spend and rate-limit buckets shared by
+  every worker, with atomic admission, crash-safe holds, UTC-aligned windows and
+  spend that survives restarts. An unreachable store raises
+  `parry.StateUnavailable` (fail closed). `budget_period` makes `max_cost_usd` a
+  rolling budget.
+- Redis response cache (`guard.set_cache("redis", url=...)`) shared across
+  hosts; `cache_partition="scope"` keeps tenants' entries apart.
+
+**Budget**
+- Concurrent calls hold their worst-case cost until billed, so they can't
+  overshoot a budget together. A mid-stream abort now closes the HTTP response
+  so the provider stops generating.
+- `set_budget()` called again keeps the scope's spend; `guard.reset_budgets()`
+  zeroes it on purpose.
+
+**Efficiency**
+- Identical concurrent cache misses make one provider call (`stats.coalesced`).
+- parry and SDK retries no longer multiply: at most 3 requests instead of 9 with
+  default clients.
+- SQLite writes are batched in the background (~30× less storage time per
+  call); `cache_max_bytes` bounds cache memory (256 MiB by default).
+
+**Operations**
+- `PARRY_DISABLE=1` kill switch passes every call straight through.
+- The ledger records scope, tier, latency and cache hits; `parry stats` and the
+  dashboard show spend per scope and cache savings.
+
+## 0.5.0 <Badge text="2026-11-23" variant="tip" />
+
+Budget correctness. See
+[CHANGELOG.md](https://github.com/IND-Anshuman/parry/blob/main/CHANGELOG.md) for
+the full list.
+
+**Budget**
+- Per-tenant budgets (`guard.set_budget(scope, usd, period=...)`): cap spend for
+  a named scope on a self-resetting `"minute"`/`"hour"`/`"day"` window; scope
+  calls with `with guard.scope(scope): ...`. A call must fit both its scope
+  budget and `max_cost_usd`.
+- Mid-stream enforcement: a runaway stream raises `BudgetExceeded` from the
+  iterator the moment it crosses the limit, not after the whole billable
+  response arrives. Off via `guard.enforce_stream_budget = False`.
+- Tool-spend accounting (`guard.record_tool` / `reserve_tool`): charge paid tool
+  calls against the budget; counts toward scope and `max_cost_usd`, shown as
+  `stats.tool_cost_usd`.
+
 ## 0.4.0 <Badge text="2026-11-15" variant="tip" />
 
 Operating the guard in production. See

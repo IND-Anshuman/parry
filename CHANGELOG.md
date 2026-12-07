@@ -6,6 +6,113 @@ uses [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [1.0.0] - 2026-12-07
+
+**First stable release.** From here the public API — everything exported from
+`parry`, the `Parry(...)` options and the `parry` command line — follows Semantic
+Versioning: breaking changes only in a new major version.
+
+This release is about **holding the line under real load**: budgets and rate
+limits that hold across every worker and host, under concurrency, streams that
+really stop, no paying twice for one answer, and a guard that stays off the
+disk's critical path. It lifts the old "not for multi-process deployments"
+caveat.
+
+### Added
+
+- **Budgets and rate limits shared across processes and hosts.**
+  `Parry(state="sqlite:///path.db")` (one host) or `state="redis://..."` (many
+  hosts, `parry[redis]` extra) puts `max_cost_usd`, every scope budget, paid-tool
+  spend and the per-model rate-limit buckets in a store every worker shares.
+  Admission is atomic in the store (a SQLite `BEGIN IMMEDIATE` transaction or a
+  Redis Lua script), holds are leases that expire if a worker crashes, budget
+  windows align to UTC, and spend survives restarts. An unreachable store refuses
+  the call with the new `parry.StateUnavailable` (fail closed).
+  `guard.reset_budgets()` resets shared budgets; `reset_stats()` no longer does
+  when the state is shared. `SQLiteState`, `RedisState` and the `BudgetState`
+  interface are public for custom stores.
+- **`budget_period`** makes `max_cost_usd` a rolling budget (`"day"`, ...).
+- **Redis response cache.** `guard.set_cache("redis", url=...)` adds a cache
+  shared across hosts behind the in-memory one; outages are treated as misses.
+- **`cache_partition="scope"`** keeps tenants' cache entries apart.
+- **A richer ledger.** Rows now record the budget scope, pricing tier, latency
+  and cache hits (with the spend they saved). `parry stats --db` and the
+  dashboard report spend per scope and cache savings; older ledgers are upgraded
+  in place.
+- **`PARRY_DISABLE` kill switch.** Set `PARRY_DISABLE=1` to make every hook,
+  wrapped client, callback and the LiteLLM shim pass straight through to the
+  SDK, with no code change or redeploy. Read per call, so it can be flipped at
+  runtime.
+- **Coalescing of identical concurrent misses.** Identical requests that miss
+  the cache at the same moment now make one provider call; the rest wait for it
+  and are served from the cache (`stats.coalesced`). Waiters go ahead on their
+  own if the call fails or its response can't be cached. Threads and asyncio
+  alike; disable with `Parry(coalesce=False)`.
+- **`cache_max_bytes`** (default 256 MiB) bounds the in-memory cache by size as
+  well as entry count, so large responses can't exhaust memory.
+  `Cache(max_bytes=...)` on the native cache.
+- `guard.flush()` commits queued SQLite writes immediately; `guard.close()`
+  flushes and closes the SQLite store and the state backend.
+
+### Changed
+
+- **Budgets hold under concurrency.** Each admitted call now holds its
+  worst-case cost (prompt + `max_tokens` output) against its scope budget and
+  `max_cost_usd` until it is accounted, with check-and-hold as one atomic step,
+  so concurrent calls can no longer overshoot a budget together. Admission of a
+  single call is unchanged. Tool reservations now count against `max_cost_usd`
+  too. `guard.budget_reserve_output = False` holds only the prompt estimate.
+  `BudgetExceeded.spent_usd` now includes what in-flight calls hold.
+- **Calling `set_budget()` again keeps the scope's spend.** It updates the limit
+  and period instead of starting the scope over, so re-running setup code (a
+  worker restart, a config reload) can't wipe a tenant's spend for the day.
+  Use `guard.reset_budgets()` to zero spend on purpose.
+- **parry and SDK retries no longer multiply.** `max_attempts` now caps total
+  HTTP attempts including the SDK's own `max_retries`: with default clients a
+  failing call makes at most 3 requests instead of 9. Clients with
+  `max_retries=0` keep parry as the only retry layer, unchanged.
+- **SQLite writes are batched off the hot path.** Cache entries and ledger rows
+  are committed by a background writer (WAL, `synchronous=NORMAL`) instead of
+  one commit per write — about 30× less time per call spent on storage. The
+  guard reads its own writes; other processes see them within ~50 ms, and
+  everything is flushed at exit, on `uninstall()` and at the end of a
+  `with guard:` block.
+- The mid-stream budget check tokenizes only newly streamed text instead of the
+  whole output on every check (≈160× less tokenizing on a 10k-token stream).
+
+### Fixed
+
+- **A mid-stream budget abort now closes the HTTP response.** Previously the
+  exception was raised but the connection stayed open until garbage collection,
+  so the provider could keep generating — and billing — the rest of the output.
+
+## [0.5.0] - 2026-11-23
+
+This release is about **budget correctness** — parry's defensible ground. Cap
+spend per tenant on a self-resetting window, stop a runaway stream the moment it
+crosses the line, and charge paid tools against the same budget.
+
+### Added
+
+- **Per-tenant budgets with automatic reset.** `guard.set_budget(scope, usd,
+  period=...)` caps spend for a named scope (e.g. a tenant), optionally on a
+  rolling `"minute"` / `"hour"` / `"day"` window that resets itself (monotonic
+  clock, so a system-clock change can't skip or reopen a window). Scope calls
+  with `with guard.scope(scope): ...` — nestable and async-safe via a
+  `ContextVar`. A call must fit both its scope budget and the guard-wide
+  `max_cost_usd`; `guard.budget_remaining(scope)` reports what's left.
+- **Mid-stream budget enforcement.** A streaming response that starts cheap and
+  runs away is now stopped mid-generation: parry estimates spend as output
+  accumulates and raises `BudgetExceeded` from the iterator the moment the limit
+  (scope or `max_cost_usd`) is crossed, instead of after the whole billable
+  response arrives. Disable with `guard.enforce_stream_budget = False`.
+- **Tool-spend accounting.** `guard.record_tool(usd)` charges a paid tool call
+  (web search, code exec, …) against the budget; `guard.reserve_tool(usd)`
+  reserves before the call and returns a handle to `settle(actual)` or
+  `release()` (also a context manager). Tool spend counts toward both the scope
+  budget and `max_cost_usd`, and surfaces as `stats.tool_cost_usd`. Both raise
+  `BudgetExceeded` if the charge wouldn't fit.
+
 ## [0.4.0] - 2026-11-15
 
 This release is about **operating the guard in production**: see what it's doing
