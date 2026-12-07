@@ -17,6 +17,8 @@ guard = Parry(
     cache=True,
     cache_ttl=3600,
     cache_size=10_000,
+    cache_max_bytes=256 * 1024 * 1024,
+    coalesce=True,
     rate_limit=True,
     on_rate_limit="wait",
     max_wait=60.0,
@@ -35,13 +37,18 @@ guard = Parry(
 | `cache` | `bool` | `True` | serve identical requests from the cache |
 | `cache_ttl` | `float \| None` | `3600` | seconds an entry lives. `None` means it lives until evicted by size |
 | `cache_size` | `int` | `10_000` | maximum number of entries. The cache is **always** bounded, so `None` or `0` raises `ValueError` |
+| `cache_max_bytes` | `int \| None` | `268_435_456` | memory bound (256 MiB) for keys and values in the in-memory cache. `None` keeps only the entry bound |
+| `coalesce` | `bool` | `True` | identical requests that miss at the same time wait for one provider call |
+| `state` | `str \| Path \| BudgetState \| None` | `None` | where budgets and rate limits live. `"sqlite:///path.db"` shares them between processes on one host, `"redis://host:6379/0"` across hosts |
+| `budget_period` | `str \| float \| None` | `None` | make `max_cost_usd` a rolling budget: `"minute"`, `"hour"`, `"day"` or seconds |
+| `cache_partition` | `"scope" \| None` | `None` | `"scope"` keeps each budget scope's (tenant's) cache entries apart |
 | `rate_limit` | `bool` | `True` | apply per-model token buckets |
 | `on_rate_limit` | `"wait" \| "raise"` | `"wait"` | sleep until a slot frees, or raise `RateLimited` immediately |
 | `max_wait` | `float` | `60.0` | in `"wait"` mode, raise `RateLimited` once waiting would exceed this many seconds |
 | `cost_tracking` | `bool` | `True` | record spend in the ledger |
 | `max_cost_usd` | `float \| None` | `None` | hard budget for this guard's session. See [Budgets](/docs/features/budgets/) |
 | `retry` | `bool` | `True` | retry transient failures |
-| `max_attempts` | `int` | `3` | total attempts, **including** the first |
+| `max_attempts` | `int` | `3` | total HTTP attempts, **including** the first and the SDK's own retries. See [Retries](/docs/features/retries/) |
 | `retry_base_delay` | `float` | `0.5` | first backoff delay in seconds. It doubles on each attempt, with equal jitter |
 | `retry_max_delay` | `float` | `30.0` | cap for any single delay, including server `Retry-After` values |
 | `storage` | `str \| Path \| None` | `None` | SQLite file for a persistent cache and ledger |

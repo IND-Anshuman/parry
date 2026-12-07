@@ -47,13 +47,15 @@ is used instead, capped at `retry_max_delay`.
 
 ## Retries stack with the SDK's own
 
-<Aside type="caution" title="Two retry layers">
+<Aside type="note" title="Two retry layers, one budget">
 The OpenAI and Anthropic SDKs already retry twice by default
-(`max_retries=2`). With parry on top, a single request can be attempted
-`max_attempts × (max_retries + 1)` times, which is **9** with the defaults.
+(`max_retries=2`), inside each of parry's attempts. parry treats `max_attempts`
+as a cap on **total HTTP attempts**, so the layers never multiply: with the
+defaults a failing call makes at most **3** requests, not 9, and a client's own
+`max_retries` is never cut short.
 </Aside>
 
-Pick one layer to own retries:
+You can still pick one layer to own retries:
 
 ```python
 # parry is the only retry layer (recommended: consistent policy, counted in stats)

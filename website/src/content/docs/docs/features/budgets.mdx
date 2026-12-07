@@ -43,7 +43,9 @@ finish, since it has already been paid for. Every call after it is refused.
 | Guarantee | Detail |
 |---|---|
 | No call **starts** after the limit is reached | checked before rate limiting and before the network |
-| The overshoot is at most one call per thread | concurrent threads can each have one call in flight when the line is crossed |
+| Workers can share one budget | with `Parry(state="sqlite:///…")` or `state="redis://…"`, every process checks and holds against the same store, atomically |
+| Concurrent calls can't overshoot together | each admitted call holds its worst-case cost (prompt + `max_tokens` output) until it is billed, so other calls see it as spent |
+| A stopped stream stops billing | a mid-stream abort closes the HTTP response, so the provider stops generating |
 | Cache hits are always served | they cost nothing |
 | Unpriced models are invisible to the budget | add a price with `guard.set_pricing(...)` |
 | The scope is the guard's session | `guard.reset_stats()` restarts the budget |

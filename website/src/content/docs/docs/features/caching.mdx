@@ -64,8 +64,17 @@ answer. parry would rather miss than return the wrong response.
 
 The cache is a [moka](https://github.com/moka-rs/moka) LRU with a TTL. It is
 **always bounded**: `cache_size=None` or `0` raises `ValueError`, because an
-"unlimited" in-process cache is a memory leak waiting to happen. Values are
+"unlimited" in-process cache is a memory leak waiting to happen. It is bounded
+by size too: `cache_max_bytes` (256 MiB by default) caps the total bytes of keys
+and values, so a run of very large responses can't use gigabytes. Values are
 stored as strings in Rust, so eviction never needs the GIL.
+
+## Identical concurrent requests make one call
+
+When several identical requests miss at the same moment, the first is sent and
+the rest wait for its response, then are served from the cache
+(`stats.coalesced`). If that call fails or can't be cached, the waiters go
+ahead on their own. Turn it off with `Parry(coalesce=False)`.
 
 ## Cache hits return real SDK objects
 

@@ -86,9 +86,12 @@ plus a per-message overhead.
 ```python
 class Parry:
     def __init__(self, *, cache=True, rate_limit=True, cost_tracking=True, retry=True,
-                 max_cost_usd=None, cache_ttl=3600, cache_size=10_000,
+                 max_cost_usd=None, on_unpriced="raise", cache_ttl=3600,
+                 cache_size=10_000, cache_max_bytes=256 * 1024 * 1024,
                  on_rate_limit="wait", max_wait=60.0, max_attempts=3,
-                 retry_base_delay=0.5, retry_max_delay=30.0, storage=None): ...
+                 retry_base_delay=0.5, retry_max_delay=30.0, storage=None,
+                 coalesce=True, state=None, budget_period=None,
+                 cache_partition=None): ...
 ```
 
 See [Configuration](/docs/reference/configuration/) for every option.
@@ -104,6 +107,10 @@ See [Configuration](/docs/reference/configuration/) for every option.
 | `set_cache(backend="memory", *, path=None)` | `Parry` | `"memory"` or `"sqlite"` |
 | `storage(path)` | `Parry` | enable SQLite persistence |
 | `clear_cache()` | `None` | empty the memory and SQLite caches |
+| `flush()` | `None` | commit queued SQLite writes now (they are otherwise batched in the background) |
+| `reset_budgets()` | `None` | zero every budget's spend; with a shared `state`, for every process |
+| `close()` | `None` | flush and close the SQLite store and the state backend |
+| `set_cache("redis", url=...)` | `Parry` | add a Redis cache shared across hosts |
 | `reset_stats()` | `None` | zero the counters and session spend, which restarts the budget |
 
 ### Activation
