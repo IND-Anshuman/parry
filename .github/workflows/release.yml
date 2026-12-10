@@ -24,7 +24,7 @@ jobs:
           - { os: ubuntu-latest, target: x86_64, manylinux: musllinux_1_2 }
           - { os: windows-latest, target: x64, manylinux: "" }
           - { os: macos-15-intel, target: x86_64, manylinux: "" }
-          - { os: macos-14, target: aarch64, manylinux: "" }
+          - { os: macos-15, target: aarch64, manylinux: "" }
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
