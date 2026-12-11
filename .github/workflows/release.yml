@@ -12,7 +12,13 @@ permissions:
   contents: read
 
 jobs:
+  # The full CI suite, run against the released commit. Nothing is built or
+  # published unless it passes.
+  ci:
+    uses: ./.github/workflows/ci.yml
+
   wheels:
+    needs: [ci]
     name: Wheels ${{ matrix.platform.os }} / ${{ matrix.platform.target }} ${{ matrix.platform.manylinux }}
     runs-on: ${{ matrix.platform.os }}
     strategy:

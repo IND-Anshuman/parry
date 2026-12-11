@@ -268,13 +268,14 @@ The cache key is a blake3 hash of:
 - the provider, the endpoint and the client's `base_url`, so OpenAI, Azure
   and a local server never share entries
 - every request field **except** `stream`, `stream_options`, `timeout`,
-  `extra_headers`, `extra_query`, `extra_body`, `user`, `metadata`, `store`,
-  `service_tier`, `safety_identifier`, `prompt_cache_key`,
-  `prompt_cache_retention`, `background` and `betas`
+  `extra_headers`, `user`, `metadata`, `store`, `service_tier`,
+  `safety_identifier`, `prompt_cache_key`, `prompt_cache_retention` and
+  `background`. `extra_body`, `extra_query` and `betas` **are** part of the
+  key, because they carry parameters that change the answer.
 
-The request JSON is canonicalised first: keys are sorted, CRLF becomes LF and
-leading/trailing whitespace of strings is trimmed. Internal whitespace and
-everything else are kept exactly. Changing `temperature`, `response_format`,
+The request JSON is canonicalised first: object keys are sorted. Strings are
+kept exactly, whitespace included, so `stop=["\n"]` and `stop=["\n\n"]` are
+different requests. Changing `temperature`, `response_format`,
 `system`, `tools`, `max_tokens` or anything else semantic is a cache miss.
 
 Not cached: streaming requests (they never *read* the cache), Responses API
@@ -461,12 +462,24 @@ it at runtime works too, and `install()` logs a warning while it is set.
 | SDK not installed | `install()` skips it |
 | Retries exhausted | re-raises the SDK's last exception unchanged |
 
-## What isn't intercepted (v0.1)
+## Helper methods and responses parry can't read
 
-- `client.chat.completions.parse(...)` and `client.responses.parse(...)`
-- `client.messages.stream(...)`, `client.beta.chat.completions.stream(...)` and other stream *helpers*. `create(stream=True)` is covered
-- `.with_streaming_response` (rate limit and budget apply; no caching or cost)
-- `create(stream=True)` through `.with_raw_response` (rate limit and budget apply; no caching or cost)
+- `chat.completions.parse(...)`, `responses.parse(...)` and Anthropic's
+  `messages.parse(...)`: rate limits, budgets and cost tracking apply. They are
+  never cached, because their results hold your own classes.
+- Anthropic's `messages.stream(...)` helper: the budget is checked when you
+  call it, and the call is billed from the stream's final message when its
+  `with` block exits. OpenAI's `.stream(...)` helpers go through `create()`, so
+  they are covered like `create(stream=True)`. Helpers are not cached, and
+  mid-stream budget enforcement doesn't apply to them.
+- `.with_streaming_response`, and `create(stream=True)` through
+  `.with_raw_response`: parry never sees these bodies, so it charges the worst
+  case it reserved (the prompt estimate plus `max_tokens` of output) and marks
+  the cost as estimated. Set `max_tokens` on these calls; without it only the
+  prompt is charged.
+
+## What isn't intercepted
+
 - embeddings, batches, files, images and audio
 - `client.with_options(...)` returns a *new* client. If you used `wrap()`,
   wrap that one too. Global `install()` covers it automatically.

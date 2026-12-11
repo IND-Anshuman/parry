@@ -23,6 +23,11 @@ bypassed: ContextVar[bool] = ContextVar("parry_bypassed", default=False)
 
 CLIENT_ATTR = "_parry_guard"
 
+#: True while a hooked SDK method runs, so a hooked method it calls in turn (a
+#: helper that delegates to ``create`` in some SDK version) passes straight
+#: through instead of being metered twice.
+inside: ContextVar[bool] = ContextVar("parry_inside", default=False)
+
 DISABLE_ENV = "PARRY_DISABLE"
 _TRUTHY = frozenset({"1", "true", "yes", "on"})
 

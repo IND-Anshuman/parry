@@ -397,6 +397,7 @@ class _Call:
         "scope",
         "hold",
         "flight",
+        "kind",
         "_json",
         "_json_done",
         "_prompt_tokens",
@@ -416,8 +417,10 @@ class _Call:
         is_async: bool,
         async_raw_parse: bool,
         is_stream: bool = False,
+        kind: str = "call",
     ):
         self.guard = guard
+        self.kind = kind
         self.adapter = adapter
         self.resource = resource
         self.kwargs = kwargs
@@ -442,7 +445,12 @@ class _Call:
         self._out_tokens = 0
         self._probe_at = 0.0  # last shared-store probe (monotonic), for throttling
         self.key: str | None = None
-        if guard.cache and self.mode != "stream" and adapter.cacheable_request(kwargs):
+        if (
+            guard.cache
+            and kind == "call"  # parse() results hold the caller's own classes
+            and self.mode != "stream"
+            and adapter.cacheable_request(kwargs)
+        ):
             payload = self.payload_json()
             if payload is not None:
                 client = getattr(resource, "_client", None)
@@ -712,7 +720,7 @@ class _Call:
 
     def complete(self, result: Any) -> Any:
         if self.mode == "stream" or (self.mode == "raw" and self.streaming):
-            self.release_hold()  # not metered, so nothing will settle the hold
+            self.account_unread()
             return result
         if self.mode == "raw":
             try:
@@ -733,7 +741,7 @@ class _Call:
 
     async def complete_async(self, result: Any) -> Any:
         if self.mode == "stream" or (self.mode == "raw" and self.streaming):
-            self.release_hold()
+            self.account_unread()
             return result
         if self.mode == "raw":
             try:
@@ -769,6 +777,61 @@ class _Call:
             weakref.finalize(stream, hold.release)
         except TypeError:  # not weak-referenceable: don't risk leaking the hold
             hold.release()
+
+    def account_unread(self) -> None:
+        """Bill a response parry cannot read (``.with_streaming_response``, or a
+        raw streamed response): its body goes straight to the caller, so its
+        usage is never seen. Charge the worst case instead: the prompt estimate
+        plus ``max_tokens`` of output. Over-counting keeps the budget a hard
+        stop; releasing the hold would let these calls spend without limit."""
+        self.account_estimate(UsageDetail(self.prompt_tokens(), self._max_tokens() or 0))
+
+    def account_estimate(self, detail: UsageDetail, response: Any = None) -> None:
+        """Charge an estimated usage (no provider-reported counts)."""
+        try:
+            cost = self.guard._record_tiered(
+                self.provider,
+                self.model,
+                detail,
+                self.tier,
+                True,
+                scope=self.scope,
+                latency_ms=self._latency_ms(),
+            )
+            self.guard._charge(self.scope, cost, self.hold)
+            if self.guard._observers:
+                self.guard._emit(self._event(response, detail, cost, True))
+        except Exception as exc:  # bookkeeping must never break the user's call
+            log.warning("parry: bookkeeping failed for %s:%s (%s)", self.provider, self.model, exc)
+        finally:
+            self.release_hold()
+
+    def account_snapshot(self, stream: Any) -> None:
+        """Bill a helper stream (Anthropic ``messages.stream()``) from the
+        message snapshot it accumulated. A stream closed before it finished
+        has no final usage yet, so its output is counted from the text."""
+        snap = None
+        if stream is not None:
+            try:
+                snap = stream.current_message_snapshot
+            except Exception:  # nothing received yet
+                snap = None
+        if snap is None:
+            self.account_estimate(UsageDetail(self.prompt_tokens(), 0))
+            return
+        detail = self.adapter.usage_detailed(snap)
+        if detail is not None and _get(snap, "stop_reason"):
+            self.account(snap)
+            return
+        text = "".join(
+            str(_get(block, "text", "") or "") for block in (_get(snap, "content", None) or [])
+        )
+        out = count_tokens(text, self.model) if text else 0
+        if detail is None:
+            detail = UsageDetail(self.prompt_tokens(), out)
+        else:
+            detail = detail._replace(output=max(detail.output, out))
+        self.account_estimate(detail, snap)
 
     def account(self, response: Any) -> None:
         try:
@@ -840,6 +903,76 @@ class _Call:
             log.warning(
                 "parry: stream bookkeeping failed for %s:%s (%s)", self.provider, self.model, exc
             )
+
+
+class _MeteredStreamManager:
+    """Wraps an SDK stream manager so the call is rate-limited when the request
+    is actually sent (on enter) and billed when the stream closes (on exit).
+    Everything else is forwarded to the SDK's manager."""
+
+    def __init__(self, manager: Any, call: _Call) -> None:
+        self._manager = manager
+        self._call = call
+        self._stream: Any = None
+        self._done = False
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._manager, name)
+
+    def _finish(self, *, failed: bool = False) -> None:
+        if self._done:
+            return
+        self._done = True
+        if failed:
+            self._call.release_hold()  # the request was refused: nothing billed
+        else:
+            self._call.account_snapshot(self._stream)
+
+    def __enter__(self) -> Any:
+        g, waited = self._call.guard, None
+        while True:
+            wait, waited = g._rate_wait(self._call, waited)
+            if wait <= 0:
+                break
+            time.sleep(wait)
+        token = _state.inside.set(True)
+        try:
+            self._stream = self._manager.__enter__()
+        except BaseException:
+            self._finish(failed=True)
+            raise
+        finally:
+            _state.inside.reset(token)
+        return self._stream
+
+    def __exit__(self, *exc: Any) -> Any:
+        try:
+            return self._manager.__exit__(*exc)
+        finally:
+            self._finish()
+
+    async def __aenter__(self) -> Any:
+        g, waited = self._call.guard, None
+        while True:
+            wait, waited = g._rate_wait(self._call, waited)
+            if wait <= 0:
+                break
+            await asyncio.sleep(wait)
+        token = _state.inside.set(True)
+        try:
+            self._stream = await self._manager.__aenter__()
+        except BaseException:
+            self._finish(failed=True)
+            raise
+        finally:
+            _state.inside.reset(token)
+        return self._stream
+
+    async def __aexit__(self, *exc: Any) -> Any:
+        try:
+            return await self._manager.__aexit__(*exc)
+        finally:
+            self._finish()
 
 
 class ToolReservation:
@@ -1727,7 +1860,10 @@ class Parry:
         args: tuple[Any, ...],
         kwargs: dict[str, Any],
         is_stream: bool = False,
+        kind: str = "call",
     ) -> Any:
+        if kind == "stream_helper":
+            return self._invoke_stream_helper(adapter, original, resource, args, kwargs)
         if args or _state.disabled():  # odd positional calls, or the kill switch
             return original(resource, *args, **kwargs)
         self._count("requests")
@@ -1740,6 +1876,7 @@ class Parry:
             is_async=False,
             async_raw_parse=False,
             is_stream=is_stream,
+            kind=kind,
         )
         try:
             hit = call.lookup()
@@ -1787,6 +1924,7 @@ class Parry:
         kwargs: dict[str, Any],
         async_raw_parse: bool,
         is_stream: bool = False,
+        kind: str = "call",
     ) -> Any:
         if args or _state.disabled():
             result = original(resource, *args, **kwargs)
@@ -1801,6 +1939,7 @@ class Parry:
             is_async=True,
             async_raw_parse=async_raw_parse,
             is_stream=is_stream,
+            kind=kind,
         )
         try:
             hit = await call.lookup_async()
@@ -1815,6 +1954,43 @@ class Parry:
             return await call.complete_async(result)
         finally:
             call.end_flight()
+
+    def _invoke_stream_helper(
+        self,
+        adapter: Adapter,
+        original: Callable[..., Any],
+        resource: Any,
+        args: tuple[Any, ...],
+        kwargs: dict[str, Any],
+    ) -> Any:
+        """A method that returns a stream *manager* (Anthropic's
+        ``messages.stream()``). The budget is checked and held now; the request
+        itself goes out when the manager is entered, and is billed from the
+        stream's snapshot when it exits. Not cached, and not retried by parry
+        (the SDK retries the connection itself)."""
+        if args or _state.disabled():
+            return original(resource, *args, **kwargs)
+        self._count("requests")
+        _state.note_intercept()
+        call = _Call(
+            self,
+            adapter,
+            resource,
+            kwargs,
+            is_async=False,
+            async_raw_parse=False,
+            kind="stream_helper",
+        )
+        call.admit()
+        try:
+            call.apply_key()
+            manager = original(resource, **kwargs)
+        except BaseException:
+            call.release_hold()
+            raise
+        wrapped = _MeteredStreamManager(manager, call)
+        call._release_hold_on_gc(wrapped)
+        return wrapped
 
     async def _send_async(
         self, call: _Call, original: Callable[..., Any], resource: Any, kwargs: dict[str, Any]

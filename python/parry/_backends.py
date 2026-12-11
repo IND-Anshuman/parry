@@ -61,7 +61,10 @@ def open_state(spec: str | Path | BudgetState) -> BudgetState:
         return BudgetBook()
     if spec.startswith("sqlite://"):
         path = spec[len("sqlite://") :]
-        # sqlite:///C:/x.db on Windows → C:/x.db; sqlite:///var/x.db → /var/x.db
+        # sqlite:///C:/x.db on Windows → C:/x.db; sqlite:///var/x.db → /var/x.db;
+        # SQLAlchemy-style sqlite:////var/x.db → /var/x.db (not //var/x.db).
+        while path.startswith("//"):
+            path = path[1:]
         if len(path) > 3 and path[0] == "/" and path[2] == ":":
             path = path[1:]
         if not path:

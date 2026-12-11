@@ -4,7 +4,32 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project
 uses [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
 
+## [1.0.1] - 2026-12-11
+
+### Fixed
+
+- **The cache could return one request's answer for a different request.**
+  `extra_body`, `extra_query` and `betas` were left out of the cache key,
+  though they carry parameters that change the answer (reasoning settings, an
+  API version, beta features). They are now part of it.
+- **Strings in the cache key are no longer trimmed.** `stop=["\n"]` and
+  `stop=["\n\n"]` shared one entry, as did prompts differing only in leading
+  or trailing whitespace. Strings are now hashed exactly. Existing cache
+  entries whose requests had surrounding whitespace simply miss once.
+- **Budget bypasses through the SDKs' helper methods.** `chat.completions.parse()`,
+  `responses.parse()` and Anthropic's `messages.parse()` and `messages.stream()`
+  send their request without going through `create()`, so they never counted
+  toward `max_cost_usd`. They are now budgeted and metered (and never cached).
+- **`.with_streaming_response` spent without limit.** Its hold was released
+  and nothing was charged. parry can't read that body, so it now charges the
+  worst case it reserved (prompt estimate plus `max_tokens`), marked as
+  estimated. The same applies to `create(stream=True)` through
+  `.with_raw_response`.
+- `sqlite:////abs/path.db` (SQLAlchemy-style, four slashes) opened `//abs/path.db`.
+- Releases now run the full CI suite first and publish only if it passes, and
+  the Apple Silicon wheel builds on `macos-15` (`macos-14` runners are retired).
 
 ## [1.0.0] - 2026-12-07
 

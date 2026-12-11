@@ -337,11 +337,18 @@ mod tests {
         .unwrap();
         let b = make_key(
             "openai",
-            r#"{"messages":[{"content":" hi ","role":"user"}],"model":"gpt-4o"}"#,
+            r#"{"messages":[{"content":"hi","role":"user"}],"model":"gpt-4o"}"#,
         )
         .unwrap();
         assert_eq!(a, b);
         assert_eq!(a.len(), 64);
+        // Whitespace is part of the request: it is never trimmed away.
+        let padded = make_key(
+            "openai",
+            r#"{"messages":[{"content":" hi ","role":"user"}],"model":"gpt-4o"}"#,
+        )
+        .unwrap();
+        assert_ne!(a, padded);
     }
 
     #[test]

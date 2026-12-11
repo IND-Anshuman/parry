@@ -29,15 +29,17 @@ The cache key is a **blake3** hash of two things:
 | Ignored (non-semantic) | Part of the key (everything else), for example |
 |---|---|
 | `stream`, `stream_options`, `timeout` | `model`, `messages`, `input`, `system`, `instructions` |
-| `extra_headers`, `extra_query`, `extra_body` | `temperature`, `top_p`, `seed`, `stop`, `n` |
+| `extra_headers` | `temperature`, `top_p`, `seed`, `stop`, `n` |
 | `user`, `metadata`, `store`, `service_tier` | `max_tokens`, `max_completion_tokens` |
 | `safety_identifier`, `prompt_cache_key`, `prompt_cache_retention` | `tools`, `tool_choice`, `response_format` |
-| `background`, `betas` | `reasoning`, `thinking`, `output_config`, … |
+| `background` | `reasoning`, `thinking`, `output_config`, … |
+| | `extra_body`, `extra_query`, `betas` |
 
-Before hashing, the request JSON is **canonicalised**: object keys are sorted,
-`\r\n` becomes `\n`, and leading and trailing whitespace of every string is
-trimmed. Internal whitespace is kept exactly, because it matters for code.
-Timestamps are not stripped, because that would change what the prompt means.
+Before hashing, the request JSON is **canonicalised**: object keys are sorted.
+Strings are kept exactly, whitespace included: `stop=["\n"]` and
+`stop=["\n\n"]` are different requests, and a trailing newline can change what
+a model writes. Timestamps are not stripped, because that would change what the
+prompt means.
 
 Try it:
 

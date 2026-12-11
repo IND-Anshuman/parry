@@ -96,9 +96,11 @@ impl From<NormalizeError> for PyErr {
     }
 }
 
-/// Canonicalise a JSON document so that semantically identical requests hash
-/// identically: object keys are sorted, CRLF becomes LF and leading/trailing
-/// whitespace of every string is trimmed. Internal whitespace is preserved.
+/// Canonicalise a JSON document so that the same request hashes identically
+/// however its keys were ordered. Strings are kept byte for byte: whitespace
+/// is meaningful (a stop sequence of one newline and one of two newlines are
+/// different requests, and a trailing space or newline can change what a model
+/// writes).
 pub fn normalize_json(payload: &str) -> Result<String, NormalizeError> {
     let value: Value = serde_json::from_str(payload)?;
     let mut out = String::with_capacity(payload.len());
@@ -112,7 +114,7 @@ fn write_canonical(value: &Value, out: &mut String) {
             // `Display` for these variants is already canonical JSON.
             let _ = write!(out, "{value}");
         }
-        Value::String(s) => write_string(&normalize_text(s), out),
+        Value::String(s) => write_string(s, out),
         Value::Array(items) => {
             out.push('[');
             for (i, item) in items.iter().enumerate() {
@@ -147,15 +149,6 @@ fn write_canonical(value: &Value, out: &mut String) {
 fn write_string(s: &str, out: &mut String) {
     // `Value::String` display performs correct JSON escaping.
     let _ = write!(out, "{}", Value::String(s.to_owned()));
-}
-
-fn normalize_text(s: &str) -> String {
-    let trimmed = s.trim();
-    if trimmed.contains('\r') {
-        trimmed.replace("\r\n", "\n")
-    } else {
-        trimmed.to_owned()
-    }
 }
 
 /// Pick the tiktoken encoding for a model name.
@@ -231,7 +224,7 @@ pub fn estimate_tokens(py: Python<'_>, payload_json: &str, model: &str) -> PyRes
     Ok(py.detach(|| estimate_payload_tokens(payload_json, model))?)
 }
 
-/// Canonicalise a JSON-encoded request payload (sorted keys, trimmed strings).
+/// Canonicalise a JSON-encoded request payload (sorted keys, strings kept exactly).
 #[pyfunction]
 pub fn normalize(py: Python<'_>, payload_json: &str) -> PyResult<String> {
     Ok(py.detach(|| normalize_json(payload_json))?)
@@ -250,9 +243,13 @@ mod tests {
     }
 
     #[test]
-    fn strings_are_trimmed_and_crlf_normalised() {
+    fn strings_are_kept_exactly() {
         let a = normalize_json(r#"{"content":"  hello\r\nworld \n"}"#).unwrap();
-        assert_eq!(a, r#"{"content":"hello\nworld"}"#);
+        assert_eq!(a, r#"{"content":"  hello\r\nworld \n"}"#);
+        // Whitespace-only stop sequences must not collapse into one key.
+        let one = normalize_json(r#"{"stop":["\n"]}"#).unwrap();
+        let two = normalize_json(r#"{"stop":["\n\n"]}"#).unwrap();
+        assert_ne!(one, two);
     }
 
     #[test]

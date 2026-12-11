@@ -26,9 +26,10 @@ def test_cache_standalone_roundtrip():
 
 
 def test_cache_key_is_canonical():
-    a = Cache.make_key("ns", '{"b": 1, "a": "  hi  "}')
+    a = Cache.make_key("ns", '{"b": 1, "a": "hi"}')
     b = Cache.make_key("ns", '{"a": "hi", "b": 1}')
-    assert a == b
+    assert a == b  # key order doesn't matter
+    assert a != Cache.make_key("ns", '{"a": "  hi  ", "b": 1}')  # whitespace does
     assert a != Cache.make_key("other", '{"a": "hi", "b": 1}')
     with pytest.raises(ValueError):
         Cache.make_key("ns", "{not json")

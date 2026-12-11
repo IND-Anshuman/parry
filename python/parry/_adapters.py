@@ -37,15 +37,15 @@ class UsageDetail(NamedTuple):
 
 
 # Request fields that never change what the model returns. Everything else
-# is part of the cache key (see PLAN.md, "cache key").
+# is part of the cache key. ``extra_body``, ``extra_query`` and ``betas`` are
+# deliberately absent: they carry provider parameters (reasoning settings, an
+# API version, beta features) that do change the answer.
 NON_SEMANTIC_KEYS = frozenset(
     {
         "stream",
         "stream_options",
         "timeout",
         "extra_headers",
-        "extra_query",
-        "extra_body",
         "user",
         "metadata",
         "store",
@@ -54,7 +54,6 @@ NON_SEMANTIC_KEYS = frozenset(
         "prompt_cache_key",
         "prompt_cache_retention",
         "background",
-        "betas",
     }
 )
 
@@ -96,6 +95,10 @@ def is_given(value: Any) -> bool:
 
 
 def _json_default(obj: Any) -> Any:
+    if isinstance(obj, type):
+        # A structured-output schema class (``response_format=MyModel`` on
+        # ``.parse()``): name it, rather than give up on the whole request.
+        return {"__type__": f"{obj.__module__}.{obj.__qualname__}"}
     dump = getattr(obj, "model_dump", None)
     if callable(dump):
         return dump(mode="json", exclude_unset=True)

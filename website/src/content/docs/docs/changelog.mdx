@@ -5,6 +5,21 @@ description: Release history for parry.
 
 import { Badge } from '@astrojs/starlight/components';
 
+## 1.0.1 <Badge text="2026-12-11" variant="tip" />
+
+Fixes from the 1.0 review. See
+[CHANGELOG.md](https://github.com/IND-Anshuman/parry/blob/main/CHANGELOG.md) for
+details.
+
+- **Cache key:** `extra_body`, `extra_query` and `betas` are now part of it, and
+  strings are hashed exactly (whitespace-only `stop` sequences no longer share
+  an entry).
+- **Budget:** `.parse()` and Anthropic's `messages.stream()` helper now count
+  toward `max_cost_usd`; `.with_streaming_response` is charged at its worst case
+  instead of not at all.
+- `sqlite:////abs/path.db` URLs open the right file on Linux and macOS.
+- Releases run the full CI suite before publishing.
+
 ## 1.0.0 <Badge text="2026-12-07" variant="tip" />
 
 First stable release: the public API now follows Semantic Versioning. Holding

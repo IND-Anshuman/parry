@@ -26,14 +26,22 @@ fails**, unless failing is the point, as with a budget or a rate limit in
 
 ## Not intercepted
 
-These calls go straight to the SDK in v0.1:
+These calls go straight to the SDK:
 
-- `client.chat.completions.parse(...)` and `client.responses.parse(...)`
-- the `client.messages.stream(...)` and `client.beta.chat.completions.stream(...)` helpers.
-  `create(stream=True)` **is** covered.
-- `.with_streaming_response`: rate limits and the budget apply, but there is no caching or cost tracking
-- `create(stream=True)` through `.with_raw_response`: rate limits and the budget apply, but there is no caching or cost tracking
 - embeddings, batches, files, images and audio
+
+These are covered, with limits:
+
+- `chat.completions.parse(...)`, `responses.parse(...)` and Anthropic's
+  `messages.parse(...)`: budgeted and metered, never cached.
+- Anthropic's `messages.stream(...)` helper: budgeted when called, billed from
+  the final message when its `with` block exits. No caching, and no mid-stream
+  budget abort. OpenAI's `.stream(...)` helpers go through `create()` and are
+  covered fully.
+- `.with_streaming_response`, and `create(stream=True)` through
+  `.with_raw_response`: parry can't read the body, so it charges the worst case
+  (prompt estimate plus `max_tokens`) as an estimated cost. Set `max_tokens` on
+  these calls.
 
 <Aside type="caution" title="Per process">
 The cache, rate limits and ledger are **per process**. With several workers,

@@ -29,7 +29,7 @@ from ._parry_native import Cache, Cost, RateLimit, Retry, count_tokens, estimate
 from ._queue import RetryQueue
 from ._redact import Redactor
 
-__version__ = "1.0.0"
+__version__ = "1.0.1"
 
 __all__ = [
     "AsyncCachedRawResponse",

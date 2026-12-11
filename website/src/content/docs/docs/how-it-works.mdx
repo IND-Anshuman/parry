@@ -77,8 +77,9 @@ instead of blocking, so sync code can call `time.sleep` and async code can
 - **Positional arguments**: SDK `create()` methods are keyword-only. A call
   with positional arguments is passed straight through.
 
-<Aside type="caution" title="Not intercepted in v0.1">
-`chat.completions.parse()`, `responses.parse()`, the `messages.stream()` helper,
-`.with_streaming_response`, embeddings, batches, files, images and audio. See
+<Aside type="caution" title="Not intercepted">
+Embeddings, batches, files, images and audio. `.parse()` and the
+`messages.stream()` helper are covered, and `.with_streaming_response` is
+charged at its worst case. See
 [Failure modes](/docs/reference/failure-modes/#not-intercepted).
 </Aside>

@@ -48,6 +48,11 @@ class _Target(NamedTuple):
     is_async: bool
     method: str = "create"
     is_stream: bool = False
+    #: "call" for create-style methods; "parse" for the SDKs' structured-output
+    #: helpers (metered and budgeted, never cached: their results hold the
+    #: caller's own classes); "stream_helper" for a method that returns a stream
+    #: *manager* (Anthropic's ``messages.stream()``), metered when it closes.
+    kind: str = "call"
 
 
 def _build_targets() -> tuple[_Target, ...]:
@@ -77,6 +82,49 @@ def _build_targets() -> tuple[_Target, ...]:
             True,
         ),
     ]
+    # Structured-output and streaming helpers. They send their request with the
+    # resource's own ``_post`` rather than through ``create``, so without hooks
+    # of their own they would skip the budget entirely. Missing ones (an older
+    # SDK, a moved module) simply don't load.
+    for module, cls_name, adapter, is_async in (
+        ("openai.resources.chat.completions", "Completions", OPENAI_CHAT, False),
+        ("openai.resources.chat.completions", "AsyncCompletions", OPENAI_CHAT, True),
+        ("openai.resources.beta.chat.completions", "Completions", OPENAI_CHAT, False),
+        ("openai.resources.beta.chat.completions", "AsyncCompletions", OPENAI_CHAT, True),
+        ("openai.resources.responses", "Responses", OPENAI_RESPONSES, False),
+        ("openai.resources.responses", "AsyncResponses", OPENAI_RESPONSES, True),
+        ("anthropic.resources.messages", "Messages", ANTHROPIC_MESSAGES, False),
+        ("anthropic.resources.messages", "AsyncMessages", ANTHROPIC_MESSAGES, True),
+        ("anthropic.resources.beta.messages", "Messages", ANTHROPIC_BETA_MESSAGES, False),
+        ("anthropic.resources.beta.messages", "AsyncMessages", ANTHROPIC_BETA_MESSAGES, True),
+    ):
+        provider = module.split(".", 1)[0]
+        targets.append(
+            _Target(provider, module, cls_name, adapter, is_async, "parse", kind="parse")
+        )
+    for cls_name, is_async in (("Messages", False), ("AsyncMessages", True)):
+        targets.append(
+            _Target(
+                "anthropic",
+                "anthropic.resources.messages",
+                cls_name,
+                ANTHROPIC_MESSAGES,
+                is_async,
+                "stream",
+                kind="stream_helper",
+            )
+        )
+        targets.append(
+            _Target(
+                "anthropic",
+                "anthropic.resources.beta.messages",
+                cls_name,
+                ANTHROPIC_BETA_MESSAGES,
+                is_async,
+                "stream",
+                kind="stream_helper",
+            )
+        )
     # OpenAI-shaped SDKs (groq, together, ...): the same create hook, bound to
     # each SDK's own resource classes by duck typing in _load().
     for provider, module, sync_cls, async_cls, completion_type in OPENAI_SHAPED:
@@ -142,31 +190,60 @@ TARGETS: tuple[_Target, ...] = _build_targets()
 ALL_PROVIDERS: tuple[str, ...] = tuple(dict.fromkeys(t.provider for t in TARGETS))
 
 _applied: dict[tuple[type, str], Any] = {}  # (class, method name) -> original
+
 _bound: weakref.WeakKeyDictionary[Any, Any] = weakref.WeakKeyDictionary()
 
 
-def _make_sync(original: Any, adapter: Adapter, is_stream: bool) -> Any:
+def _make_sync(original: Any, adapter: Adapter, is_stream: bool, kind: str = "call") -> Any:
     @functools.wraps(original)
     def hook(self: Any, *args: Any, **kwargs: Any) -> Any:
         guard = _state.active_guard(self)
-        if guard is None:
+        if guard is None or _state.inside.get():
             return original(self, *args, **kwargs)
-        return guard._invoke(adapter, original, self, args, kwargs, is_stream)
+        token = _state.inside.set(True)
+        try:
+            return guard._invoke(adapter, original, self, args, kwargs, is_stream, kind)
+        finally:
+            _state.inside.reset(token)
 
     hook.__parry_original__ = original  # type: ignore[attr-defined]
     return hook
 
 
-def _make_async(original: Any, adapter: Adapter, async_raw_parse: bool, is_stream: bool) -> Any:
+def _make_async(
+    original: Any, adapter: Adapter, async_raw_parse: bool, is_stream: bool, kind: str = "call"
+) -> Any:
+    if kind == "stream_helper":
+        # ``AsyncMessages.stream`` is a plain method returning a manager, not a
+        # coroutine: keep it synchronous so ``async with client.messages.stream()``
+        # still works.
+        @functools.wraps(original)
+        def helper_hook(self: Any, *args: Any, **kwargs: Any) -> Any:
+            guard = _state.active_guard(self)
+            if guard is None or _state.inside.get():
+                return original(self, *args, **kwargs)
+            token = _state.inside.set(True)
+            try:
+                return guard._invoke_stream_helper(adapter, original, self, args, kwargs)
+            finally:
+                _state.inside.reset(token)
+
+        helper_hook.__parry_original__ = original  # type: ignore[attr-defined]
+        return helper_hook
+
     @functools.wraps(original)
     async def hook(self: Any, *args: Any, **kwargs: Any) -> Any:
         guard = _state.active_guard(self)
-        if guard is None:
+        if guard is None or _state.inside.get():
             result = original(self, *args, **kwargs)
             return await result if inspect.isawaitable(result) else result
-        return await guard._invoke_async(
-            adapter, original, self, args, kwargs, async_raw_parse, is_stream
-        )
+        token = _state.inside.set(True)
+        try:
+            return await guard._invoke_async(
+                adapter, original, self, args, kwargs, async_raw_parse, is_stream, kind
+            )
+        finally:
+            _state.inside.reset(token)
 
     hook.__parry_original__ = original  # type: ignore[attr-defined]
     return hook
@@ -211,10 +288,14 @@ def apply(
                     # synchronous .parse() even on async clients.
                     legacy = hasattr(sys.modules.get(cls.__module__), "_legacy_response")
                     patched = _make_async(
-                        current, t.adapter, async_raw_parse=not legacy, is_stream=t.is_stream
+                        current,
+                        t.adapter,
+                        async_raw_parse=not legacy,
+                        is_stream=t.is_stream,
+                        kind=t.kind,
                     )
                 else:
-                    patched = _make_sync(current, t.adapter, is_stream=t.is_stream)
+                    patched = _make_sync(current, t.adapter, is_stream=t.is_stream, kind=t.kind)
                 setattr(cls, t.method, patched)
                 _applied[(cls, t.method)] = current
                 log.debug("parry: hooked %s.%s.%s", cls.__module__, cls.__qualname__, t.method)
