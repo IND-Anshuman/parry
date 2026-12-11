@@ -141,11 +141,34 @@ class SQLiteState(BudgetState):
             conn = sqlite3.connect(
                 self.path, timeout=timeout, isolation_level=None, check_same_thread=False
             )
-            conn.execute("PRAGMA journal_mode=WAL")
-            conn.execute("PRAGMA synchronous=NORMAL")
-            conn.executescript(_SCHEMA)
         except sqlite3.Error as exc:
             raise StateUnavailable(f"parry: state store {self.path} unavailable ({exc})") from exc
+        # Switching a new file to WAL, or creating its tables, while other
+        # processes do the same can fail with "database is locked" at once:
+        # SQLite doesn't always run its busy handler for these steps. Retry
+        # with backoff until the timeout runs out.
+        deadline = time.monotonic() + timeout
+        delay = 0.01
+        while True:
+            try:
+                conn.execute("PRAGMA journal_mode=WAL")
+                conn.execute("PRAGMA synchronous=NORMAL")
+                conn.executescript(_SCHEMA)
+                break
+            except sqlite3.OperationalError as exc:
+                busy = "locked" in str(exc) or "busy" in str(exc)
+                if not busy or time.monotonic() + delay > deadline:
+                    conn.close()
+                    raise StateUnavailable(
+                        f"parry: state store {self.path} unavailable ({exc})"
+                    ) from exc
+                time.sleep(delay)
+                delay = min(delay * 2, 0.25)
+            except sqlite3.Error as exc:
+                conn.close()
+                raise StateUnavailable(
+                    f"parry: state store {self.path} unavailable ({exc})"
+                ) from exc
         self._conn: sqlite3.Connection | None = conn
 
     @contextlib.contextmanager

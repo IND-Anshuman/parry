@@ -28,6 +28,9 @@ uses [Semantic Versioning](https://semver.org/).
   estimated. The same applies to `create(stream=True)` through
   `.with_raw_response`.
 - `sqlite:////abs/path.db` (SQLAlchemy-style, four slashes) opened `//abs/path.db`.
+- Several processes opening the same new SQLite state file at once could fail
+  with "database is locked" (seen on macOS): setting it up now retries until
+  the connection timeout.
 - Releases now run the full CI suite first and publish only if it passes, and
   the Apple Silicon wheel builds on `macos-15` (`macos-14` runners are retired).
 
