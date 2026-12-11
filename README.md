@@ -5,6 +5,7 @@
 One line to install. No rewrites. Works with OpenAI, Anthropic, LangChain and LlamaIndex.
 
 [![CI](https://github.com/IND-Anshuman/parry/actions/workflows/ci.yml/badge.svg)](https://github.com/IND-Anshuman/parry/actions/workflows/ci.yml)
+[![OpenSSF Scorecard](https://api.scorecard.dev/projects/github.com/IND-Anshuman/parry/badge)](https://scorecard.dev/viewer/?uri=github.com/IND-Anshuman/parry)
 ![Python](https://img.shields.io/badge/python-3.10%20|%203.11%20|%203.12%20|%203.13%20|%203.14-blue)
 ![License](https://img.shields.io/badge/license-MIT-green)
 
