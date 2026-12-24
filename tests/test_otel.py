@@ -148,3 +148,98 @@ def test_max_tokens_attribute(mock, openai_client, tracer_and_spans):
             handle.uninstrument()
     a = _attrs(exporter.get_finished_spans()[0])
     assert a["gen_ai.request.max_tokens"] == 256
+
+
+# --- runs and metrics ------------------------------------------------------------
+
+
+@pytest.fixture
+def reader_and_meter():
+    from opentelemetry.sdk.metrics import MeterProvider
+    from opentelemetry.sdk.metrics.export import InMemoryMetricReader
+
+    reader = InMemoryMetricReader()
+    return reader, MeterProvider([reader]).get_meter("test")
+
+
+def _points(reader):
+    out = {}
+    data = reader.get_metrics_data()
+    for rm in data.resource_metrics if data else ():
+        for sm in rm.scope_metrics:
+            for m in sm.metrics:
+                out[m.name] = [(dict(p.attributes), p) for p in m.data.data_points]
+    return out
+
+
+def test_a_run_is_a_span_around_its_calls(mock, openai_client, tracer_and_spans):
+    tracer, exporter = tracer_and_spans
+    guard = parry.install(cache=False)
+    guard.set_budget("acme", 5.0)
+    handle = otel.instrument(guard, tracer=tracer, metrics=False)
+    with guard.scope("acme"), guard.run(1.0, max_calls=3) as run, run.agent("writer"):
+        chat(openai_client)
+    call, outer = exporter.get_finished_spans()
+    a = _attrs(outer)
+    assert outer.name == "invoke_agent"
+    assert call.parent.span_id == outer.context.span_id
+    assert a["parry.scope"] == "acme"
+    assert a["parry.budget.limit_usd"] == 1.0
+    assert a["parry.budget.spent_usd"] == pytest.approx(run.spent)
+    assert a["gen_ai.agent.iteration_budget"] == 3
+    assert a["gen_ai.agent.iteration_budget.consumed"] == 1
+    assert _attrs(call)["gen_ai.agent.name"] == "writer"
+    assert _attrs(call)["parry.run.id"] == run.id
+    handle.uninstrument()
+    with guard.run(1.0):
+        pass
+    assert len(exporter.get_finished_spans()) == 2
+
+
+def test_metrics(mock, openai_client, tracer_and_spans, reader_and_meter):
+    reader, meter = reader_and_meter
+    guard = parry.install(cache=False, max_cost_usd=10)
+    guard.set_budget("acme", 5.0)
+    otel.instrument(guard, tracer=tracer_and_spans[0], meter=meter)
+    with guard.scope("acme"), guard.run(1.0, max_calls=1) as run, run.agent("writer"):
+        chat(openai_client)
+        with pytest.raises(parry.RunLimitExceeded):
+            chat(openai_client)
+    points = _points(reader)
+    ((labels, cost),) = points["parry.cost.usd"]
+    assert cost.value == pytest.approx(run.spent)
+    assert (labels["parry.scope"], labels["gen_ai.agent.name"]) == ("acme", "writer")
+    assert "run:" not in str(labels)  # one series per run would never stop growing
+    spent = {a["parry.scope"]: p.value for a, p in points["parry.budget.spent"]}
+    assert spent == pytest.approx({"acme": run.spent, "max_cost_usd": run.spent})
+    refused = {a["parry.reason"]: p.value for a, p in points["parry.calls.refused"]}
+    assert refused["run_limit"] == 1
+    assert {a["gen_ai.token.type"] for a, _ in points["gen_ai.client.token.usage"]} == {
+        "input",
+        "output",
+    }
+
+
+def test_the_dashboard_only_asks_for_metrics_that_exist(
+    mock, openai_client, tracer_and_spans, reader_and_meter
+):
+    import json
+    import re
+    from pathlib import Path
+
+    reader, meter = reader_and_meter
+    guard = parry.install(max_cost_usd=10)
+    otel.instrument(guard, tracer=tracer_and_spans[0], meter=meter)
+    chat(openai_client)
+    # How the Prometheus exporter spells them.
+    known = set()
+    for name in _points(reader):
+        base = name.replace(".", "_")
+        known |= {base, f"{base}_total", f"{base}_seconds_bucket", f"{base}_sum"}
+    path = Path(__file__).parent.parent / "examples" / "grafana" / "parry-budgets.json"
+    board = json.loads(path.read_text(encoding="utf-8"))
+    exprs = [t["expr"] for p in board["panels"] for t in p.get("targets", [])]
+    assert exprs
+    used = set(re.findall(r"\b(?:parry|gen_ai_client)_\w+", " ".join(exprs)))
+    used -= {"parry_scope", "parry_reason", "parry_cache_hit"}
+    assert used <= known

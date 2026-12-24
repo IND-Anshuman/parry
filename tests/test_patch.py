@@ -2,16 +2,22 @@
 
 from __future__ import annotations
 
+import asyncio
 import inspect
 
 import pytest
-from conftest import chat, message
+from conftest import chat, message, priced_guard
 
 import parry
-from parry import Parry
+from parry import BudgetExceeded, Parry
 
 openai = pytest.importorskip("openai")
 anthropic = pytest.importorskip("anthropic")
+
+# Input is free and output is $0.001/token; the mock returns 5 output tokens,
+# so one billed call costs exactly $0.005.
+OUT_PER_CALL = 0.005
+CLAUDE = "claude-sonnet-5-5"
 
 
 # --- install / uninstall ------------------------------------------------------
@@ -167,6 +173,8 @@ def test_install_async_only(mock, openai_client, async_openai_client):
 
 
 def test_openai_responses_api(mock, openai_client):
+    if not hasattr(openai_client, "responses"):
+        pytest.skip("the Responses API needs openai >= 1.66")
     guard = parry.install()
     r1 = openai_client.responses.create(model="gpt-4.1-mini", input="hello")
     r2 = openai_client.responses.create(model="gpt-4.1-mini", input="hello")
@@ -176,6 +184,8 @@ def test_openai_responses_api(mock, openai_client):
 
 
 def test_responses_background_not_cached(mock, openai_client):
+    if not hasattr(openai_client, "responses"):
+        pytest.skip("the Responses API needs openai >= 1.66")
     parry.install()
     openai_client.responses.create(model="gpt-4.1", input="x", background=True)
     openai_client.responses.create(model="gpt-4.1", input="x", background=True)
@@ -233,6 +243,8 @@ async def test_openai_async_stream(mock, async_openai_client):
 
 
 def test_responses_stream(mock, openai_client):
+    if not hasattr(openai_client, "responses"):
+        pytest.skip("the Responses API needs openai >= 1.66")
     guard = parry.install()
     events = list(openai_client.responses.create(model="gpt-4.1", input="hello", stream=True))
     assert events[-1].type == "response.completed"
@@ -388,3 +400,50 @@ async def test_async_stream_closed_early_is_metered_not_cached(mock, async_anthr
         model="claude-opus-5-5", max_tokens=10, messages=[{"role": "user", "content": "a b c"}]
     )
     assert mock.count() == 2
+
+
+def _stream_kwargs() -> dict:
+    return {"model": CLAUDE, "max_tokens": 64, "messages": [{"role": "user", "content": "hi"}]}
+
+
+def test_anthropic_stream_helper_is_metered_and_budgeted(anthropic_client, mock):
+    guard = priced_guard(cache=False, max_cost_usd=OUT_PER_CALL)
+    with anthropic_client.messages.stream(**_stream_kwargs()) as stream:
+        assert stream.get_final_text().strip() == "echo: hi"
+    assert guard.stats.total_cost_usd == pytest.approx(OUT_PER_CALL)
+    with pytest.raises(BudgetExceeded):
+        anthropic_client.messages.stream(**_stream_kwargs())
+    assert mock.count("/v1/messages") == 1
+
+
+def test_anthropic_stream_helper_text_stream(anthropic_client):
+    guard = priced_guard(cache=False)
+    with anthropic_client.messages.stream(**_stream_kwargs()) as stream:
+        assert "".join(stream.text_stream).strip() == "echo: hi"
+    assert guard.stats.total_cost_usd == pytest.approx(OUT_PER_CALL)
+
+
+def test_anthropic_stream_helper_never_entered_releases_its_hold(anthropic_client, mock):
+    guard = priced_guard(cache=False, max_cost_usd=1.0)
+    manager = anthropic_client.messages.stream(**_stream_kwargs())
+    assert guard._state.held(parry._budget.GLOBAL) > 0
+    del manager
+    import gc
+
+    gc.collect()
+    assert guard._state.held(parry._budget.GLOBAL) == 0
+    assert mock.count("/v1/messages") == 0  # the request was never sent
+
+
+def test_async_anthropic_stream_helper_is_metered(async_anthropic_client, mock):
+    guard = priced_guard(cache=False, max_cost_usd=OUT_PER_CALL)
+
+    async def run() -> str:
+        async with async_anthropic_client.messages.stream(**_stream_kwargs()) as stream:
+            return await stream.get_final_text()
+
+    assert asyncio.run(run()).strip() == "echo: hi"
+    assert guard.stats.total_cost_usd == pytest.approx(OUT_PER_CALL)
+    with pytest.raises(BudgetExceeded):
+        async_anthropic_client.messages.stream(**_stream_kwargs())
+    assert mock.count("/v1/messages") == 1

@@ -46,7 +46,7 @@ def test_openai_shaped_adapter_parses_like_openai():
             }
         }
     )
-    assert detail == (600, 200, 400, 0, 0)
+    assert detail == (600, 200, 400, 0, 0, 0)
 
 
 def test_openai_shaped_providers_are_registered():
@@ -98,6 +98,26 @@ def test_generic_patcher_hooks_an_openai_shaped_sdk(monkeypatch):
     assert not hasattr(CompletionsResource.__dict__["create"], "__parry_original__")
 
 
+def test_installed_sdk_with_nothing_hookable_warns(monkeypatch, caplog):
+    # The SDK imports but its resource class moved: the guard would silently
+    # enforce nothing for this provider, so say so loudly.
+    mod = types.ModuleType("driftsdk.resources")
+    monkeypatch.setitem(sys.modules, "driftsdk.resources", mod)  # class is gone
+    adapter = openai_shaped_adapter("driftsdk", "driftsdk.types:ChatCompletion")
+    target = _patch._Target("driftsdk", "driftsdk.resources", "Completions", adapter, False)
+    monkeypatch.setattr(_patch, "TARGETS", _patch.TARGETS + (target,))
+
+    with caplog.at_level("WARNING", logger="parry"):
+        _patch.apply(providers=("driftsdk",))
+    assert any("driftsdk" in r.getMessage() for r in caplog.records)
+
+
+def test_absent_sdk_does_not_warn(caplog):
+    with caplog.at_level("WARNING", logger="parry"):
+        _patch.apply(providers=("cohere",))  # not installed in the test env
+    assert not caplog.records
+
+
 # --- Google Gen AI ------------------------------------------------------------
 
 
@@ -113,7 +133,7 @@ def test_google_usage_splits_cache_and_bills_thinking_as_output():
         )
     )
     # 1000 prompt includes 400 cached → 600 fresh input; 200 + 50 thinking out.
-    assert detail == (600, 250, 400, 0, 0)
+    assert detail == (600, 250, 400, 0, 0, 50)
     assert detail.total_input == 1000
 
 
@@ -157,7 +177,16 @@ def test_google_stream_accumulator_meters_without_caching():
 
 
 def test_install_can_opt_out_of_every_provider():
-    parry.install(openai=False, anthropic=False, groq=False, together=False, google=False)
+    parry.install(
+        openai=False,
+        anthropic=False,
+        groq=False,
+        together=False,
+        google=False,
+        ollama=False,
+        mistral=False,
+        cohere=False,
+    )
     assert not _patch.is_installed()
 
 
@@ -194,7 +223,7 @@ def test_ollama_usage_from_top_level_counts():
     resp = types.SimpleNamespace(
         model="llama3.3", prompt_eval_count=120, eval_count=45, message=None
     )
-    assert OLLAMA_CHAT.usage_detailed(resp) == (120, 45, 0, 0, 0)
+    assert OLLAMA_CHAT.usage_detailed(resp) == (120, 45, 0, 0, 0, 0)
     # A mid-stream chunk with no counts yet reports no usage.
     assert OLLAMA_CHAT.usage(types.SimpleNamespace(prompt_eval_count=None, eval_count=None)) is None
 
@@ -218,7 +247,7 @@ def test_ollama_stream_accumulator_reads_done_chunk():
 def test_mistral_usage_is_openai_shaped():
     assert MISTRAL_CHAT.provider == "mistral"
     detail = MISTRAL_CHAT.usage_detailed({"usage": {"prompt_tokens": 30, "completion_tokens": 12}})
-    assert detail == (30, 12, 0, 0, 0)
+    assert detail == (30, 12, 0, 0, 0, 0)
 
 
 def test_mistral_stream_accumulator_unwraps_data():
@@ -239,11 +268,11 @@ def test_mistral_stream_accumulator_unwraps_data():
 
 def test_cohere_usage_v2_and_v1_shapes():
     v2 = COHERE_CHAT.usage_detailed({"usage": {"tokens": {"input_tokens": 40, "output_tokens": 9}}})
-    assert v2 == (40, 9, 0, 0, 0)
+    assert v2 == (40, 9, 0, 0, 0, 0)
     v1 = COHERE_CHAT.usage_detailed(
         {"meta": {"billed_units": {"input_tokens": 5, "output_tokens": 3}}}
     )
-    assert v1 == (5, 3, 0, 0, 0)
+    assert v1 == (5, 3, 0, 0, 0, 0)
     assert COHERE_CHAT.usage_detailed({"something_else": 1}) is None
 
 
@@ -266,7 +295,7 @@ def test_bedrock_usage_splits_cache_tokens():
     detail = BEDROCK_CONVERSE.usage_detailed(
         {"usage": {"inputTokens": 100, "outputTokens": 40, "cacheReadInputTokens": 20}}
     )
-    assert detail == (100, 40, 20, 0, 0)
+    assert detail == (100, 40, 20, 0, 0, 0)
     assert detail.total_input == 120
     assert (
         BEDROCK_CONVERSE.model({"modelId": "anthropic.claude-sonnet"}) == "anthropic.claude-sonnet"
