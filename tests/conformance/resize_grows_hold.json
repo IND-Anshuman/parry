@@ -1,0 +1,19 @@
+{
+  "name": "resize_grows_hold",
+  "purpose": "resize replaces a hold's amount, up or down, and later admits see the new amount.",
+  "steps": [
+    {"op": "configure", "scope": "a", "limit": 1.0, "period": null},
+    {"op": "admit", "scopes": ["a"], "need": 0.25, "hold": 0.25, "as": "h1",
+     "expect": {"rejection": null, "held": true, "scopes": ["a"]}},
+    {"op": "status", "scope": "a", "expect": [1.0, 0.0, 0.25]},
+    {"op": "resize", "hold": "h1", "amount": 0.75},
+    {"op": "status", "scope": "a", "expect": [1.0, 0.0, 0.75]},
+    {"op": "admit", "scopes": ["a"], "need": 0.5, "hold": 0.5,
+     "expect": {"rejection": {"scope": "a", "kind": "estimate", "committed": 0.75, "limit": 1.0},
+                "held": false, "scopes": ["a"]}},
+    {"op": "resize", "hold": "h1", "amount": 0.125},
+    {"op": "status", "scope": "a", "expect": [1.0, 0.0, 0.125]},
+    {"op": "settle", "charges": {}, "hold": "h1"},
+    {"op": "status", "scope": "a", "expect": [1.0, 0.0, 0.0]}
+  ]
+}

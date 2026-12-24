@@ -1,0 +1,17 @@
+{
+  "name": "missing_scopes_are_ignored",
+  "purpose": "Scopes that were never configured are skipped, not refused; duplicates in a request count once.",
+  "steps": [
+    {"op": "configure", "scope": "a", "limit": 1.0, "period": null},
+    {"op": "admit", "scopes": ["nope"], "need": 5.0, "hold": 1.0,
+     "expect": {"rejection": null, "held": false, "scopes": []}},
+    {"op": "admit", "scopes": ["nope", "a"], "need": 0.5, "hold": 0.5, "as": "h1",
+     "expect": {"rejection": null, "held": true, "scopes": ["a"]}},
+    {"op": "admit", "scopes": ["a", "a"], "need": 0.25, "hold": 0.25,
+     "expect": {"rejection": null, "held": true, "scopes": ["a"]}},
+    {"op": "status", "scope": "a", "expect": [1.0, 0.0, 0.75]},
+    {"op": "status", "scope": "nope", "expect": null},
+    {"op": "settle", "charges": {"nope": 1.0}},
+    {"op": "status", "scope": "nope", "expect": null}
+  ]
+}

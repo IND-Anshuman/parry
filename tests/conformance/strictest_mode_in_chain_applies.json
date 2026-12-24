@@ -1,0 +1,22 @@
+{
+  "name": "strictest_mode_in_chain_applies",
+  "purpose": "One strict scope anywhere in the chain, even one with no limit, switches the whole chain to the strict terms; without it the chain keeps the plain estimate.",
+  "steps": [
+    {"op": "configure", "scope": "a", "limit": 1.0, "period": null},
+    {"op": "configure", "scope": "b", "limit": null, "period": null, "mode": "strict"},
+    {"op": "admit", "scopes": ["a", "b"], "need": 0.125, "hold": 0.125,
+     "strict": {"need": 2.0, "hold": 2.0},
+     "expect": {"rejection": {"scope": "a", "kind": "estimate", "committed": 0.0, "limit": 1.0},
+                "held": false, "scopes": ["a", "b"], "strict": true}},
+    {"op": "admit", "scopes": ["a"], "need": 0.125,
+     "strict": {"need": 2.0, "hold": 2.0},
+     "expect": {"rejection": null, "held": false, "scopes": ["a"], "strict": false}},
+    {"op": "admit", "scopes": ["a", "b"], "need": 0.125, "hold": 0.125, "as": "h",
+     "strict": {"need": 0.5, "hold": 0.5},
+     "expect": {"rejection": null, "held": true, "scopes": ["a", "b"], "strict": true}},
+    {"op": "status", "scope": "a", "expect": [1.0, 0.0, 0.5]},
+    {"op": "status", "scope": "b", "expect": [null, 0.0, 0.5]},
+    {"op": "release", "hold": "h"},
+    {"op": "status", "scope": "a", "expect": [1.0, 0.0, 0.0]}
+  ]
+}

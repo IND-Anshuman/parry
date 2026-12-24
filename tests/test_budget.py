@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import pytest
-from conftest import chat
+from conftest import answer_model, chat, priced_guard
 
 import parry
 from parry import BudgetExceeded, _budget
@@ -12,6 +12,7 @@ from parry import BudgetExceeded, _budget
 # pre-call budget check never trips on the prompt), output is $0.001/token and
 # the mock returns 5 completion tokens, i.e. $0.005 per model call.
 OUT_PER_CALL = 0.005
+CLAUDE = "claude-sonnet-5-5"
 
 
 def _priced(**kwargs) -> parry.Parry:
@@ -267,6 +268,35 @@ def test_concurrent_calls_cannot_overshoot_scope_budget(mock, openai_client):
     assert guard.budget_remaining("t") == pytest.approx(0.0)
 
 
+def test_concurrent_calls_without_max_tokens_cannot_overshoot(mock, openai_client):
+    # No max_tokens: each call holds budget_default_output_tokens of output
+    # instead of nothing, so concurrent calls can't all pass on the same dollars.
+    from concurrent.futures import ThreadPoolExecutor
+
+    guard = _priced(max_cost_usd=0.02)
+    guard.budget_default_output_tokens = 5  # same worst case as max_tokens=5
+    mock.state.delay = 0.3
+
+    def one(i: int) -> bool:
+        try:
+            chat(openai_client, content=f"q{i}")  # no max_tokens
+            return True
+        except BudgetExceeded:
+            return False
+
+    with ThreadPoolExecutor(max_workers=10) as pool:
+        results = list(pool.map(one, range(10)))
+    assert (results.count(True), results.count(False)) == (4, 6)
+    assert guard.total_cost_usd <= 0.02 + 1e-9
+    assert guard._inflight == 0.0
+
+
+def test_default_output_reserve_is_on_by_default():
+    g = parry.Parry()
+    assert g.budget_reserve_output is True
+    assert g.budget_default_output_tokens > 0
+
+
 def test_sequential_call_with_large_max_tokens_is_still_admitted(openai_client):
     # The hold is the worst case, but admission only needs the prompt to fit,
     # so a lone call with a generous max_tokens behaves exactly as before.
@@ -318,3 +348,69 @@ def test_tool_reservation_counts_against_global_budget(openai_client):
     held.release()
     assert guard._inflight == 0.0
     chat(openai_client, max_tokens=5)  # headroom is back once the tool releases
+
+
+def test_openai_parse_counts_toward_the_budget(openai_client, mock):
+    answer = answer_model()
+    if not hasattr(openai_client.chat.completions, "parse"):
+        pytest.skip("this openai version has no chat.completions.parse")
+    mock.state.reply = '{"answer": "42"}'
+    guard = priced_guard(cache=True, max_cost_usd=OUT_PER_CALL)
+    kwargs = {"model": "gpt-4o", "messages": [{"role": "user", "content": "q"}]}
+    r = openai_client.chat.completions.parse(response_format=answer, **kwargs)
+    assert r.choices[0].message.parsed.answer == "42"
+    assert guard.stats.total_cost_usd == pytest.approx(OUT_PER_CALL)
+    with pytest.raises(BudgetExceeded):
+        openai_client.chat.completions.parse(response_format=answer, **kwargs)
+    assert mock.count("/chat/completions") == 1  # refused before sending
+
+
+def test_anthropic_parse_counts_toward_the_budget(anthropic_client, mock):
+    answer = answer_model()
+    if not hasattr(anthropic_client.messages, "parse"):
+        pytest.skip("this anthropic version has no messages.parse")
+    mock.state.reply = '{"answer": "42"}'
+    guard = priced_guard(cache=False, max_cost_usd=OUT_PER_CALL)
+    kwargs = {"model": CLAUDE, "max_tokens": 64, "messages": [{"role": "user", "content": "q"}]}
+    anthropic_client.messages.parse(output_format=answer, **kwargs)
+    assert guard.stats.total_cost_usd == pytest.approx(OUT_PER_CALL)
+    with pytest.raises(BudgetExceeded):
+        anthropic_client.messages.parse(output_format=answer, **kwargs)
+    assert mock.count("/v1/messages") == 1
+
+
+def test_with_streaming_response_is_charged_at_the_worst_case(openai_client, mock):
+    guard = priced_guard(cache=False, max_cost_usd=0.1)
+    kwargs = {"model": "gpt-4o", "messages": [{"role": "user", "content": "q"}], "max_tokens": 100}
+    with openai_client.chat.completions.with_streaming_response.create(**kwargs) as r:
+        r.read()
+    # The body was never visible to parry, so it charged 100 tokens x $0.001.
+    assert guard.stats.total_cost_usd == pytest.approx(0.1)
+    with (
+        pytest.raises(BudgetExceeded),
+        openai_client.chat.completions.with_streaming_response.create(**kwargs),
+    ):
+        pass  # the request goes out on enter, and is refused there
+    assert mock.count("/chat/completions") == 1
+
+
+def test_heartbeat_failure_never_raises():
+    def boom(*_):
+        raise ConnectionError("down")
+
+    hb = _budget._Heartbeat(write=boom, read=boom, prune=boom)
+    hb.maybe_beat(1000.0)  # no exception
+
+
+@pytest.mark.parametrize("failing", ["read", "prune"])
+def test_heartbeat_read_or_prune_failure_never_raises(failing):
+    def boom(*_):
+        raise ConnectionError("down")
+
+    stale = {"old": {"parry": "1.0.0", "protocol": 1, "seen": 0.0}}
+    hb = _budget._Heartbeat(
+        write=lambda *_: None,
+        read=boom if failing == "read" else (lambda: stale),
+        prune=boom if failing == "prune" else (lambda ids: None),
+    )
+    hb.maybe_beat(10000.0)  # no exception

@@ -1,0 +1,16 @@
+{
+  "name": "unlimited_scope_only_tracks",
+  "purpose": "A scope with no limit never refuses; it only records spend and holds.",
+  "steps": [
+    {"op": "configure", "scope": "a", "limit": null, "period": null},
+    {"op": "admit", "scopes": ["a"], "need": 1000.0, "hold": 1000.0, "charge": 1000.0, "as": "h1",
+     "expect": {"rejection": null, "held": true, "scopes": ["a"]}},
+    {"op": "status", "scope": "a", "expect": [null, 1000.0, 1000.0]},
+    {"op": "admit", "scopes": ["a"], "need": 5.0, "unpriced": true,
+     "expect": {"rejection": null, "held": false, "scopes": ["a"]}},
+    {"op": "check", "scopes": ["a"], "need": 10.0, "hold": null,
+     "expect": {"rejection": null}},
+    {"op": "settle", "charges": {"a": 5.0}, "hold": "h1"},
+    {"op": "status", "scope": "a", "expect": [null, 1005.0, 0.0]}
+  ]
+}

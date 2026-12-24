@@ -1,0 +1,23 @@
+{
+  "name": "exhausted_scope_refuses_everything",
+  "purpose": "A scope at its limit refuses every admit, even a free or unpriced one, unless exhausted_check is off; check never reports it.",
+  "steps": [
+    {"op": "configure", "scope": "a", "limit": 1.0, "period": null},
+    {"op": "settle", "charges": {"a": 1.0}},
+    {"op": "admit", "scopes": ["a"], "need": 0.0,
+     "expect": {"rejection": {"scope": "a", "kind": "exhausted", "committed": 1.0, "limit": 1.0},
+                "held": false, "scopes": ["a"]}},
+    {"op": "admit", "scopes": ["a"], "need": 0.0, "unpriced": true,
+     "expect": {"rejection": {"scope": "a", "kind": "exhausted", "committed": 1.0, "limit": 1.0},
+                "held": false, "scopes": ["a"]}},
+    {"op": "admit", "scopes": ["a"], "need": 0.0, "exhausted_check": false,
+     "expect": {"rejection": null, "held": false, "scopes": ["a"]}},
+    {"op": "admit", "scopes": ["a"], "need": 0.25, "exhausted_check": false,
+     "expect": {"rejection": {"scope": "a", "kind": "estimate", "committed": 1.0, "limit": 1.0},
+                "held": false, "scopes": ["a"]}},
+    {"op": "check", "scopes": ["a"], "need": 0.0, "hold": null,
+     "expect": {"rejection": null}},
+    {"op": "check", "scopes": ["a"], "need": 0.25, "hold": null,
+     "expect": {"rejection": {"scope": "a", "kind": "estimate", "committed": 1.0, "limit": 1.0}}}
+  ]
+}

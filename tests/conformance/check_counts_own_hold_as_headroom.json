@@ -1,0 +1,20 @@
+{
+  "name": "check_counts_own_hold_as_headroom",
+  "purpose": "check is read-only and treats the caller's own hold as headroom it may spend.",
+  "steps": [
+    {"op": "configure", "scope": "a", "limit": 1.0, "period": null},
+    {"op": "admit", "scopes": ["a"], "need": 0.25, "hold": 0.75, "as": "h1",
+     "expect": {"rejection": null, "held": true, "scopes": ["a"]}},
+    {"op": "check", "scopes": ["a"], "need": 0.5, "hold": null,
+     "expect": {"rejection": {"scope": "a", "kind": "estimate", "committed": 0.75, "limit": 1.0}}},
+    {"op": "check", "scopes": ["a"], "need": 0.5, "hold": "h1",
+     "expect": {"rejection": null}},
+    {"op": "check", "scopes": ["a"], "need": 1.0, "hold": "h1",
+     "expect": {"rejection": null}},
+    {"op": "check", "scopes": ["a"], "need": 1.25, "hold": "h1",
+     "expect": {"rejection": {"scope": "a", "kind": "estimate", "committed": 0.0, "limit": 1.0}}},
+    {"op": "check", "scopes": ["nope"], "need": 5.0, "hold": "h1",
+     "expect": {"rejection": null}},
+    {"op": "status", "scope": "a", "expect": [1.0, 0.0, 0.75]}
+  ]
+}

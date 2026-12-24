@@ -1,0 +1,17 @@
+{
+  "name": "unpriced_rejected_only_where_limited",
+  "purpose": "An unpriced charge is refused by a scope that has a limit and passes through a scope that only tracks.",
+  "steps": [
+    {"op": "configure", "scope": "a", "limit": 1.0, "period": null},
+    {"op": "configure", "scope": "b", "limit": null, "period": null},
+    {"op": "admit", "scopes": ["b"], "need": 0.0, "unpriced": true,
+     "expect": {"rejection": null, "held": false, "scopes": ["b"]}},
+    {"op": "admit", "scopes": ["a"], "need": 0.0, "unpriced": true,
+     "expect": {"rejection": {"scope": "a", "kind": "unpriced", "committed": 0.0, "limit": 1.0},
+                "held": false, "scopes": ["a"]}},
+    {"op": "admit", "scopes": ["b", "a"], "need": 0.0, "hold": 0.5, "unpriced": true,
+     "expect": {"rejection": {"scope": "a", "kind": "unpriced", "committed": 0.0, "limit": 1.0},
+                "held": false, "scopes": ["b", "a"]}},
+    {"op": "status", "scope": "b", "expect": [null, 0.0, 0.0]}
+  ]
+}

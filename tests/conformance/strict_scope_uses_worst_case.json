@@ -1,0 +1,29 @@
+{
+  "name": "strict_scope_uses_worst_case",
+  "purpose": "When any scope in the chain is strict, every scope in it is checked against the strict worst case and held at the strict hold; a chain with no strict scope ignores the strict terms.",
+  "steps": [
+    {"op": "configure", "scope": "r", "limit": 1.0, "period": null},
+    {"op": "configure", "scope": "a", "limit": 1.0, "period": null, "mode": "strict"},
+    {"op": "admit", "scopes": ["r", "a"], "need": 0.125, "hold": 0.125,
+     "strict": {"need": 2.0, "hold": 2.0},
+     "expect": {"rejection": {"scope": "r", "kind": "estimate", "committed": 0.0, "limit": 1.0},
+                "held": false, "scopes": ["r", "a"], "strict": true}},
+    {"op": "status", "scope": "r", "expect": [1.0, 0.0, 0.0]},
+    {"op": "admit", "scopes": ["r", "a"], "need": 0.125, "hold": 0.125, "as": "w",
+     "strict": {"need": 0.5, "hold": 0.75},
+     "expect": {"rejection": null, "held": true, "scopes": ["r", "a"], "strict": true}},
+    {"op": "status", "scope": "r", "expect": [1.0, 0.0, 0.75]},
+    {"op": "status", "scope": "a", "expect": [1.0, 0.0, 0.75]},
+    {"op": "admit", "scopes": ["r", "a"], "need": 0.0,
+     "strict": {"need": 0.5, "hold": 0.5},
+     "expect": {"rejection": {"scope": "r", "kind": "estimate", "committed": 0.75, "limit": 1.0},
+                "held": false, "scopes": ["r", "a"], "strict": true}},
+    {"op": "settle", "charges": {"r": 0.5, "a": 0.5}, "hold": "w"},
+    {"op": "status", "scope": "r", "expect": [1.0, 0.5, 0.0]},
+    {"op": "status", "scope": "a", "expect": [1.0, 0.5, 0.0]},
+    {"op": "admit", "scopes": ["r"], "need": 0.125, "hold": 0.125,
+     "strict": {"need": 2.0, "hold": 2.0},
+     "expect": {"rejection": null, "held": true, "scopes": ["r"], "strict": false}},
+    {"op": "status", "scope": "r", "expect": [1.0, 0.5, 0.125]}
+  ]
+}

@@ -1,0 +1,28 @@
+{
+  "name": "strict_unbounded_is_refused",
+  "purpose": "A call with unbounded output has no worst case, so a strict chain refuses it with kind unbounded. The exhausted rule still comes first, a reserve-only chain is unaffected, and a scope with no limit never refuses.",
+  "steps": [
+    {"op": "configure", "scope": "r", "limit": 1.0, "period": null},
+    {"op": "configure", "scope": "a", "limit": 1.0, "period": null, "mode": "strict"},
+    {"op": "configure", "scope": "u", "limit": null, "period": null, "mode": "strict"},
+    {"op": "admit", "scopes": ["r"], "need": 0.125,
+     "strict": {"need": null, "hold": 0.0},
+     "expect": {"rejection": null, "held": false, "scopes": ["r"], "strict": false}},
+    {"op": "admit", "scopes": ["r", "a"], "need": 0.125,
+     "strict": {"need": null, "hold": 0.0},
+     "expect": {"rejection": {"scope": "r", "kind": "unbounded", "committed": 0.0, "limit": 1.0},
+                "held": false, "scopes": ["r", "a"], "strict": true}},
+    {"op": "admit", "scopes": ["u"], "need": 0.125,
+     "strict": {"need": null, "hold": 0.0},
+     "expect": {"rejection": null, "held": false, "scopes": ["u"], "strict": true}},
+    {"op": "settle", "charges": {"a": 1.0}},
+    {"op": "admit", "scopes": ["a"], "need": 0.0,
+     "strict": {"need": null, "hold": 0.0},
+     "expect": {"rejection": {"scope": "a", "kind": "exhausted", "committed": 1.0, "limit": 1.0},
+                "held": false, "scopes": ["a"], "strict": true}},
+    {"op": "admit", "scopes": ["r", "a"], "need": 0.0, "unpriced": true,
+     "strict": {"need": null, "hold": 0.0},
+     "expect": {"rejection": {"scope": "r", "kind": "unpriced", "committed": 0.0, "limit": 1.0},
+                "held": false, "scopes": ["r", "a"], "strict": true}}
+  ]
+}

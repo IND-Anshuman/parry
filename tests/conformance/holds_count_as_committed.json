@@ -1,0 +1,17 @@
+{
+  "name": "holds_count_as_committed",
+  "purpose": "A hold makes the next admit see less headroom.",
+  "steps": [
+    {"op": "configure", "scope": "a", "limit": 1.0, "period": null},
+    {"op": "admit", "scopes": ["a"], "need": 0.4, "hold": 0.7, "as": "h1",
+     "expect": {"rejection": null, "held": true, "scopes": ["a"]}},
+    {"op": "admit", "scopes": ["a"], "need": 0.4, "hold": 0.4,
+     "expect": {"rejection": {"scope": "a", "kind": "estimate", "committed": 0.7, "limit": 1.0},
+                "held": false, "scopes": ["a"]}},
+    {"op": "status", "scope": "a", "expect": [1.0, 0.0, 0.7]},
+    {"op": "release", "hold": "h1"},
+    {"op": "status", "scope": "a", "expect": [1.0, 0.0, 0.0]},
+    {"op": "admit", "scopes": ["a"], "need": 0.4, "hold": 0.4, "as": "h2",
+     "expect": {"rejection": null, "held": true, "scopes": ["a"]}}
+  ]
+}

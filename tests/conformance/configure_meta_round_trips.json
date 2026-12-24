@@ -1,0 +1,16 @@
+{
+  "name": "configure_meta_round_trips",
+  "purpose": "Mode and parent are stored with the scope; configuring without them keeps what is stored, and an empty parent clears it.",
+  "steps": [
+    {"op": "meta", "scope": "a", "expect": null},
+    {"op": "configure", "scope": "org", "limit": 10.0, "period": null},
+    {"op": "meta", "scope": "org", "expect": {"mode": "reserve", "parent": null}},
+    {"op": "configure", "scope": "a", "limit": 1.0, "period": null, "mode": "strict", "parent": "org"},
+    {"op": "meta", "scope": "a", "expect": {"mode": "strict", "parent": "org"}},
+    {"op": "configure", "scope": "a", "limit": 2.0, "period": null},
+    {"op": "meta", "scope": "a", "expect": {"mode": "strict", "parent": "org"}},
+    {"op": "status", "scope": "a", "expect": [2.0, 0.0, 0.0]},
+    {"op": "configure", "scope": "a", "limit": 2.0, "period": null, "parent": ""},
+    {"op": "meta", "scope": "a", "expect": {"mode": "strict", "parent": null}}
+  ]
+}

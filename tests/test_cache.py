@@ -5,7 +5,7 @@ import sqlite3
 import time
 
 import pytest
-from conftest import chat
+from conftest import answer_model, chat, priced_guard
 
 import parry
 from parry import Cache, Parry
@@ -66,7 +66,8 @@ def test_second_identical_call_hits_cache_without_network(mock, openai_client):
     second = chat(openai_client)
     elapsed = time.perf_counter() - start
     assert mock.count() == 1
-    assert elapsed < 0.005, f"cache hit took {elapsed * 1000:.2f} ms"
+    # Generous: shared CI machines stall. mock.count() above proves no request was sent.
+    assert elapsed < 0.25, f"cache hit took {elapsed * 1000:.2f} ms"
     assert type(second) is type(first)
     assert second.choices[0].message.content == first.choices[0].message.content == "echo: hello"
     s = guard.stats
@@ -142,7 +143,7 @@ def test_with_raw_response_hit(mock, openai_client):
 
 
 def test_unreadable_entry_is_dropped(mock, openai_client, monkeypatch):
-    import parry._core
+    import parry._call
 
     guard = parry.install()
     chat(openai_client)
@@ -150,7 +151,7 @@ def test_unreadable_entry_is_dropped(mock, openai_client, monkeypatch):
     def broken(blob):
         raise ValueError("SDK changed shape")
 
-    monkeypatch.setattr(parry._core, "decode_response", broken)
+    monkeypatch.setattr(parry._call, "decode_response", broken)
     chat(openai_client)
     assert mock.count() == 2
     assert guard.stats.cache_hits == 0
@@ -383,3 +384,46 @@ def test_cache_partition_by_scope(mock, openai_client):
     assert mock.count() == 2
     with pytest.raises(ValueError):
         Parry(cache_partition="tenant")
+
+
+def test_extra_body_is_part_of_the_cache_key(openai_client, mock):
+    parry.install(cache=True)
+    chat(openai_client, extra_body={"reasoning_effort": "low"})
+    chat(openai_client, extra_body={"reasoning_effort": "high"})
+    assert mock.count("/chat/completions") == 2
+    chat(openai_client, extra_body={"reasoning_effort": "high"})
+    assert mock.count("/chat/completions") == 2  # same extra_body: a hit
+
+
+def test_extra_query_is_part_of_the_cache_key(openai_client, mock):
+    parry.install(cache=True)
+    chat(openai_client, extra_query={"api-version": "1"})
+    chat(openai_client, extra_query={"api-version": "2"})
+    assert mock.count() == 2  # (the mock counts paths with their query string)
+
+
+def test_whitespace_only_stop_sequences_do_not_share_an_entry(openai_client, mock):
+    parry.install(cache=True)
+    chat(openai_client, stop=["\n"])
+    chat(openai_client, stop=["\n\n"])
+    assert mock.count("/chat/completions") == 2
+
+
+def test_trailing_whitespace_in_a_prompt_is_a_different_request(openai_client, mock):
+    parry.install(cache=True)
+    chat(openai_client, content="hello")
+    chat(openai_client, content="hello ")
+    assert mock.count("/chat/completions") == 2
+
+
+def test_openai_parse_is_not_cached(openai_client, mock):
+    answer = answer_model()
+    if not hasattr(openai_client.chat.completions, "parse"):
+        pytest.skip("this openai version has no chat.completions.parse")
+    mock.state.reply = '{"answer": "42"}'
+    priced_guard(cache=True)
+    kwargs = {"model": "gpt-4o", "messages": [{"role": "user", "content": "q"}]}
+    for _ in range(2):
+        r = openai_client.chat.completions.parse(response_format=answer, **kwargs)
+        assert r.choices[0].message.parsed.answer == "42"
+    assert mock.count("/chat/completions") == 2

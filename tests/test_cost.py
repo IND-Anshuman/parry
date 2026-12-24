@@ -51,7 +51,7 @@ def test_adapter_usage_detail_splits_cache_tokens():
             }
         }
     )
-    assert oa == (600, 200, 400, 0, 0)
+    assert oa == (600, 200, 400, 0, 0, 0)
     # Anthropic reports cache tokens separately from the base input.
     an = ANTHROPIC_MESSAGES.usage_detailed(
         {
@@ -63,7 +63,7 @@ def test_adapter_usage_detail_splits_cache_tokens():
             }
         }
     )
-    assert an == (100, 50, 1000, 200, 0)
+    assert an == (100, 50, 1000, 200, 0, 0)
     # The newer per-TTL cache-creation breakdown is honoured when present.
     an2 = ANTHROPIC_MESSAGES.usage_detailed(
         {
@@ -77,7 +77,7 @@ def test_adapter_usage_detail_splits_cache_tokens():
             }
         }
     )
-    assert an2 == (100, 50, 0, 30, 70)
+    assert an2 == (100, 50, 0, 30, 70, 0)
 
 
 def test_openai_cache_read_billed_at_discount():
@@ -237,6 +237,8 @@ def test_cost_tracking_off(mock, openai_client):
 
 
 def test_responses_api_cost(mock, openai_client):
+    if not hasattr(openai_client, "responses"):
+        pytest.skip("the Responses API needs openai >= 1.66")
     guard = parry.install(cache=False)
     openai_client.responses.create(model="gpt-4.1", input="hello")
     assert guard.total_cost_usd == pytest.approx(10 * 2 / 1e6 + 5 * 8 / 1e6)
@@ -261,3 +263,75 @@ def test_stats_summary_renders(mock, openai_client):
     assert "1 hits / 1 misses" in text and "openai:gpt-4o" in text
     assert parry.stats().cache_hits == 1
     assert Parry().stats.requests == 0
+
+
+def test_set_limits_and_lookup():
+    cost = Cost()
+    assert cost.limits("no-such") is None
+    cost.set_limits("my-ft", 100, 1000)
+    assert cost.limits("my-ft-2024") == (100, 1000)
+    # Passing neither half removes the override.
+    cost.set_limits("my-ft")
+    assert cost.limits("my-ft-2024") is None
+    with pytest.raises(ValueError):
+        cost.set_limits("my-ft", 0, 10)
+
+
+def test_set_pricing_full_is_a_user_override():
+    cost = Cost()
+    cost.set_pricing_full(
+        "my-ft",
+        3.0,
+        12.0,
+        cached_input_per_million=0.3,
+        batch_multiplier=0.5,
+        long_context_threshold=1000,
+        long_input_per_million=6.0,
+        long_output_per_million=24.0,
+    )
+    assert cost.price("my-ft-1") == (3.0, 12.0)
+    rates = cost.tier_rates("my-ft")
+    assert rates["cached_input_per_million"] == pytest.approx(0.3)
+    assert rates["batch_multiplier"] == pytest.approx(0.5)
+    # A prompt over the threshold bills at the long-context rates.
+    assert cost.compute("my-ft", 2000, 0) == pytest.approx(2000 * 6.0 / 1e6)
+    with pytest.raises(ValueError):
+        cost.set_pricing_full("my-ft", float("nan"), 1.0)
+
+
+def test_load_refreshed_fills_gaps():
+    cost = Cost()
+    assert cost.price("zz-model") is None
+    n = cost.load_refreshed(
+        [
+            {
+                "provider": "test",
+                "model": "zz-model",
+                "input": 1.5,
+                "output": 6.0,
+                "max_output": 4096,
+                "context_window": 32000,
+            }
+        ]
+    )
+    assert n == 1
+    assert cost.price("zz-model-2025") == (1.5, 6.0)
+    assert cost.limits("zz-model-2025") == (4096, 32000)
+    # Loading replaces the whole refreshed tier.
+    assert cost.load_refreshed([]) == 0
+    assert cost.price("zz-model") is None
+    # A malformed row raises and changes nothing.
+    with pytest.raises(ValueError):
+        cost.load_refreshed([{"provider": "test", "model": "zz-model", "input": 1.0}])
+
+
+def test_hand_row_wins_tie_over_refreshed():
+    cost = Cost()
+    cost.load_refreshed([{"provider": "openai", "model": "gpt-4o", "input": 99.0, "output": 99.0}])
+    assert cost.price("gpt-4o") == (2.5, 10.0)
+
+
+def test_pricing_table_carries_limit_fields():
+    rows = Cost.pricing_table()
+    assert rows
+    assert all("max_output_tokens" in r and "context_window" in r for r in rows)

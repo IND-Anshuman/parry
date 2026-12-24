@@ -4,9 +4,11 @@ from __future__ import annotations
 
 import json
 import os
+import sqlite3
 import subprocess
 import sys
 import textwrap
+import time
 from pathlib import Path
 
 import pytest
@@ -231,3 +233,115 @@ def test_processes_cannot_overshoot_a_shared_budget(tmp_path, mock):
     assert mock.count("/chat/completions") == 4
     final = SQLiteState(tmp_path / "shared.db").status(GLOBAL)
     assert final[1] == pytest.approx(0.02) and final[2] == 0.0
+
+
+def test_sqlalchemy_style_absolute_sqlite_url(tmp_path):
+    posix = tmp_path.as_posix()
+    four_slashes = (
+        f"sqlite:///{posix}/a.db" if posix.startswith("/") else f"sqlite:////{posix}/a.db"
+    )
+    st = open_state(four_slashes)
+    assert isinstance(st, SQLiteState)
+    assert Path(st.path) == tmp_path / "a.db"
+    st.close()
+
+
+# --- protocol record and worker heartbeat -------------------------------------
+
+
+def _meta(path, key):
+    with sqlite3.connect(path) as c:
+        row = c.execute("SELECT value FROM parry_meta WHERE key = ?", (key,)).fetchone()
+    return row[0] if row else None
+
+
+def _set_meta(path, key, value):
+    c = sqlite3.connect(path, isolation_level=None)
+    c.execute("UPDATE parry_meta SET value = ? WHERE key = ?", (value, key))
+    c.close()
+
+
+def _insert_worker(path, wid, *, parry_version, seen, protocol=1):
+    c = sqlite3.connect(path, isolation_level=None)
+    c.execute(
+        "INSERT INTO parry_workers (id, parry, protocol, seen) VALUES (?, ?, ?, ?)",
+        (wid, parry_version, protocol, seen),
+    )
+    c.close()
+
+
+def _make_1_0_file(path, *, scope, lim, spent):
+    c = sqlite3.connect(path, isolation_level=None)
+    c.executescript(
+        """
+        CREATE TABLE parry_budgets (
+            scope TEXT PRIMARY KEY, lim REAL, period REAL,
+            start REAL NOT NULL, spent REAL NOT NULL DEFAULT 0
+        );
+        CREATE TABLE parry_holds (
+            id TEXT NOT NULL, scope TEXT NOT NULL, amount REAL NOT NULL,
+            expires REAL NOT NULL, PRIMARY KEY (id, scope)
+        );
+        CREATE INDEX parry_holds_scope ON parry_holds (scope, expires);
+        CREATE TABLE parry_buckets (key TEXT PRIMARY KEY, tat REAL NOT NULL);
+        """
+    )
+    c.execute(
+        "INSERT INTO parry_budgets (scope, lim, period, start, spent) VALUES (?, ?, NULL, 0, ?)",
+        (scope, lim, spent),
+    )
+    c.close()
+
+
+def test_sqlite_store_records_protocol_1(tmp_path):
+    st = SQLiteState(tmp_path / "s.db")
+    assert st.protocol() == 1
+    assert _meta(tmp_path / "s.db", "protocol") == "1"
+
+
+def test_sqlite_refuses_a_newer_protocol(tmp_path):
+    SQLiteState(tmp_path / "s.db").close()
+    _set_meta(tmp_path / "s.db", "protocol", "2")
+    with pytest.raises(StateUnavailable, match="speaks protocol 2; parry .* speaks protocol 1"):
+        SQLiteState(tmp_path / "s.db")
+
+
+def test_sqlite_upgrades_a_1_0_file_in_place(tmp_path):
+    _make_1_0_file(tmp_path / "s.db", scope="acme", lim=5.0, spent=1.25)
+    st = SQLiteState(tmp_path / "s.db")
+    assert st.status("acme") == (5.0, 1.25, 0.0)
+    assert st.protocol() == 1
+
+
+def test_sqlite_heartbeat_lists_this_worker(tmp_path):
+    st = SQLiteState(tmp_path / "s.db")
+    st.configure("a", 1.0, None)
+    st.admit(["a"], 0.1, hold=0.1)
+    (entry,) = st.workers().values()
+    assert entry["parry"] == parry.__version__ and entry["protocol"] == 1
+
+
+def test_older_live_worker_is_warned_about(tmp_path, caplog):
+    st = SQLiteState(tmp_path / "s.db")
+    _insert_worker(tmp_path / "s.db", "old", parry_version="0.9.0", seen=time.time())
+    st.configure("a", 1.0, None)
+    st.admit(["a"], 0.1)
+    assert "a worker running parry 0.9.0 shares this state store" in caplog.text
+
+
+def test_stale_worker_is_pruned_not_warned(tmp_path, caplog):
+    st = SQLiteState(tmp_path / "s.db")
+    _insert_worker(tmp_path / "s.db", "old", parry_version="0.9.0", seen=time.time() - 1000)
+    st.configure("a", 1.0, None)
+    st.admit(["a"], 0.1)
+    assert "0.9.0" not in caplog.text
+    with sqlite3.connect(tmp_path / "s.db") as c:
+        ids = {r[0] for r in c.execute("SELECT id FROM parry_workers")}
+    assert "old" not in ids and len(ids) == 1
+
+
+def test_acquire_alone_records_the_worker(tmp_path):
+    st = SQLiteState(tmp_path / "s.db")
+    assert st.acquire("k", 60, None, None, 1) == 0.0
+    (entry,) = st.workers().values()
+    assert entry["parry"] == parry.__version__

@@ -85,6 +85,36 @@ def test_429_is_retried_and_succeeds(mock, openai_client):
     assert guard.stats.retries == 1
 
 
+@pytest.mark.parametrize(
+    "code",
+    ["insufficient_quota", "organization_spend_limit_exceeded", "project_spend_limit_exceeded"],
+)
+def test_openai_quota_429_is_not_retried(mock, openai_client, code):
+    # Out of credit or over a spend cap: no amount of waiting fixes it, so a
+    # retry only adds requests (and latency) before the same error.
+    import openai
+
+    mock.state.failures.extend([(429, code), (429, code), (429, code)])
+    guard = parry.install(Parry(retry_base_delay=0.001))
+    with pytest.raises(openai.RateLimitError):
+        chat(openai_client)
+    assert mock.count() == 1
+    assert guard.stats.retries == 0
+
+
+def test_anthropic_spend_cap_429_is_not_retried(mock, anthropic_client):
+    import anthropic
+
+    mock.state.failures.extend([(429, "enforced_spend_limit_reached")] * 3)
+    guard = parry.install(Parry(retry_base_delay=0.001))
+    with pytest.raises(anthropic.RateLimitError):
+        anthropic_client.messages.create(
+            model="claude-haiku-5-5", max_tokens=10, messages=[{"role": "user", "content": "hi"}]
+        )
+    assert mock.count() == 1
+    assert guard.stats.retries == 0
+
+
 def test_retry_after_header_is_honoured(mock, openai_client):
     mock.state.failures.extend([429])
     mock.state.retry_after = "0.3"

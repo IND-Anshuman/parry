@@ -1,0 +1,13 @@
+{
+  "name": "remove_drops_meta",
+  "purpose": "Removing a scope also removes its mode and parent; a scope created again under the same name starts from the defaults.",
+  "steps": [
+    {"op": "configure", "scope": "a", "limit": 1.0, "period": null, "mode": "strict", "parent": "org"},
+    {"op": "meta", "scope": "a", "expect": {"mode": "strict", "parent": "org"}},
+    {"op": "remove", "scope": "a", "expect": true},
+    {"op": "meta", "scope": "a", "expect": null},
+    {"op": "status", "scope": "a", "expect": null},
+    {"op": "configure", "scope": "a", "limit": 1.0, "period": null},
+    {"op": "meta", "scope": "a", "expect": {"mode": "reserve", "parent": null}}
+  ]
+}

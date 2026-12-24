@@ -1,0 +1,14 @@
+{
+  "name": "admit_over_limit_rejects_estimate",
+  "purpose": "A charge whose estimate would cross the limit is refused, and landing exactly on the limit is allowed.",
+  "steps": [
+    {"op": "configure", "scope": "a", "limit": 1.0, "period": null},
+    {"op": "settle", "charges": {"a": 0.75}},
+    {"op": "admit", "scopes": ["a"], "need": 0.5, "hold": 0.5,
+     "expect": {"rejection": {"scope": "a", "kind": "estimate", "committed": 0.75, "limit": 1.0},
+                "held": false, "scopes": ["a"]}},
+    {"op": "status", "scope": "a", "expect": [1.0, 0.75, 0.0]},
+    {"op": "admit", "scopes": ["a"], "need": 0.25, "hold": 0.0,
+     "expect": {"rejection": null, "held": false, "scopes": ["a"]}}
+  ]
+}

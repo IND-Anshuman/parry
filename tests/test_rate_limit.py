@@ -35,7 +35,7 @@ def test_invalid_limits_rejected():
 def test_defaults_follow_provider_tables():
     guard = Parry()
     assert guard.rate_limit_for("openai", "gpt-4o")["requests_per_minute"] == 500
-    assert guard.rate_limit_for("anthropic", "claude-opus-5-5")["requests_per_minute"] == 50
+    assert guard.rate_limit_for("anthropic", "claude-opus-5-5")["requests_per_minute"] == 1000
     guard.set_rate_limit("gpt-4o", requests_per_minute=60)
     assert guard.rate_limit_for("openai", "gpt-4o")["requests_per_minute"] == 60
     assert guard.rate_limit_for("openai", "gpt-4o-mini")["requests_per_minute"] == 500

@@ -276,3 +276,28 @@ def test_redis_processes_cannot_overshoot(redis_state, tmp_path, mock):
         succeeded += json.loads(out.strip().splitlines()[-1])
     assert succeeded == 4
     assert mock.count("/chat/completions") == 4
+
+
+@needs_redis
+def test_redis_protocol_key_uses_the_prefix(redis_state):
+    st = redis_state()
+    st.configure("a", 1.0, None)
+    assert st._r.get(f"{st.prefix}protocol") in (b"1", "1")
+    assert st.protocol() == 1
+
+
+@needs_redis
+def test_redis_refuses_a_newer_protocol(redis_state):
+    st = redis_state()
+    st._r.set(f"{st.prefix}protocol", "2")
+    with pytest.raises(StateUnavailable, match="speaks protocol 2"):
+        st.configure("a", 1.0, None)
+
+
+@needs_redis
+def test_redis_heartbeat_lists_this_worker(redis_state):
+    st = redis_state()
+    st.configure("a", 1.0, None)
+    st.admit(["a"], 0.1, hold=0.1)
+    (entry,) = st.workers().values()
+    assert entry["parry"] == parry.__version__ and entry["protocol"] == 1

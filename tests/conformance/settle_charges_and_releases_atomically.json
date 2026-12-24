@@ -1,0 +1,20 @@
+{
+  "name": "settle_charges_and_releases_atomically",
+  "purpose": "settle adds the charges and drops the hold in one step, in every scope the hold covered; unknown scopes are skipped.",
+  "steps": [
+    {"op": "configure", "scope": "a", "limit": 1.0, "period": null},
+    {"op": "configure", "scope": "b", "limit": 2.0, "period": null},
+    {"op": "admit", "scopes": ["a", "b"], "need": 0.5, "hold": 0.5, "as": "h1",
+     "expect": {"rejection": null, "held": true, "scopes": ["a", "b"]}},
+    {"op": "status", "scope": "a", "expect": [1.0, 0.0, 0.5]},
+    {"op": "status", "scope": "b", "expect": [2.0, 0.0, 0.5]},
+    {"op": "settle", "charges": {"a": 0.25, "b": 0.125, "nope": 9.0}, "hold": "h1"},
+    {"op": "status", "scope": "a", "expect": [1.0, 0.25, 0.0]},
+    {"op": "status", "scope": "b", "expect": [2.0, 0.125, 0.0]},
+    {"op": "status", "scope": "nope", "expect": null},
+    {"op": "admit", "scopes": ["a"], "need": 0.25, "hold": 0.25, "as": "h2",
+     "expect": {"rejection": null, "held": true, "scopes": ["a"]}},
+    {"op": "release", "hold": "h2"},
+    {"op": "status", "scope": "a", "expect": [1.0, 0.25, 0.0]}
+  ]
+}

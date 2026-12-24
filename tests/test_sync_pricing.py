@@ -20,9 +20,9 @@ def _rows() -> dict[str, dict]:
 
 
 def test_fail_closed_and_mode_filtering():
-    # The embedding model (off-scope mode), the half-priced model (no output
-    # cost) and LiteLLM's sample_spec are all dropped.
-    assert set(_rows()) == {"gpt-4o", "gemini-3-pro"}
+    # The half-priced chat model (no output cost) and LiteLLM's sample_spec are
+    # dropped. Text generation and embeddings are kept.
+    assert set(_rows()) == {"gpt-4o", "gemini-3-pro", "text-embedding-3-small"}
 
 
 def test_openai_mapping_with_cache_and_batch():
@@ -62,3 +62,38 @@ def test_check_mode_detects_staleness(tmp_path):
     assert sp.main(["--file", str(SAMPLE), "--out", str(out), "--check"]) == 0
     out.write_text(stub, encoding="utf-8")
     assert sp.main(["--file", str(SAMPLE), "--out", str(out), "--check"]) == 1
+
+
+def test_check_mode_failure_is_not_reported_as_stale(tmp_path):
+    out = tmp_path / "gen.rs"
+    out.write_text("// SYNC:START\n// SYNC:END\n", encoding="utf-8")
+    missing = tmp_path / "missing.json"
+    # Exit 1 means "stale" to the workflow; a failed read must use another code.
+    assert sp.main(["--file", str(missing), "--out", str(out), "--check"]) == 2
+
+
+def test_embedding_row_has_zero_output_price():
+    e = _rows()["text-embedding-3-small"]
+    assert e["input"] == pytest.approx(0.02)
+    assert e["output"] == 0.0
+
+
+def test_limits_are_mapped():
+    g = _rows()["gpt-4o"]
+    assert g["max_output"] == 16384
+    assert g["context_window"] == 128000
+    gem = _rows()["gemini-3-pro"]
+    assert gem["max_output"] is None
+    assert gem["context_window"] is None
+
+
+def test_rendered_row_carries_limits():
+    data = json.loads(SAMPLE.read_text(encoding="utf-8"))
+    text = sp.render_block(sp.build_rows(data), "sample")
+    assert "max_output: Some(16384)" in text
+    assert "context_window: Some(128000)" in text
+    assert "max_output: None" in text
+
+
+def test_script_and_package_share_one_mapping():
+    assert Path(sp._mapping.__file__).name == "_pricing.py"
