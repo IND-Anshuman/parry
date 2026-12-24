@@ -68,14 +68,30 @@ def test_budget_refusal_reaches_the_caller_through_openai(mock):
     assert mock.count() == 1  # refused before the wire, and not retried
 
 
-def test_budget_refusal_reaches_the_caller_through_anthropic(mock):
+@pytest.mark.parametrize("stream", [False, True])
+def test_budget_refusal_reaches_the_caller_through_anthropic(mock, stream):
     anthropic = pytest.importorskip("anthropic")
     g = guard(max_cost_usd=0.01)
     client = anthropic.Anthropic(base_url=mock.url, api_key="k", http_client=parry.http_client(g))
     message(client)
     assert g.total_cost_usd == pytest.approx(0.015)
     with pytest.raises(parry.BudgetExceeded):
-        message(client)
+        message(client, stream=stream)
+    assert mock.count() == 1
+
+
+def test_budget_refusal_reaches_the_caller_through_async_anthropic(mock):
+    anthropic = pytest.importorskip("anthropic")
+    g = guard(max_cost_usd=0.01)
+
+    async def run():
+        http = parry.http_client(g, async_=True)
+        client = anthropic.AsyncAnthropic(base_url=mock.url, api_key="k", http_client=http)
+        await message(client)
+        with pytest.raises(parry.BudgetExceeded):
+            await message(client)
+
+    asyncio.run(run())
     assert mock.count() == 1
 
 

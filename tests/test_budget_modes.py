@@ -122,6 +122,8 @@ def test_reserve_mode_does_not_touch_the_request(mock, openai_client):
 
 
 def test_responses_injection_uses_max_output_tokens(mock, openai_client):
+    if not hasattr(openai_client, "responses"):
+        pytest.skip("this openai SDK has no responses API")
     guard = parry.install(budget_mode="strict", max_cost_usd=1.0)
     guard.set_pricing("gpt-4.1", 0.0, 1000.0, max_output_tokens=40)
     openai_client.responses.create(model="gpt-4.1", input="hello")

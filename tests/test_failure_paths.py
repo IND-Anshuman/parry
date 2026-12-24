@@ -91,6 +91,8 @@ def test_cut_stream_without_usage_is_estimated_from_its_text(mock, openai_client
 
 
 def test_incomplete_responses_result_is_billed_and_not_cached(mock, openai_client):
+    if not hasattr(openai_client, "responses"):
+        pytest.skip("this openai SDK has no responses API")
     guard = priced_guard()
     mock.state.response_status = "incomplete"
     for _ in range(2):
@@ -101,6 +103,8 @@ def test_incomplete_responses_result_is_billed_and_not_cached(mock, openai_clien
 
 
 def test_incomplete_responses_stream_is_billed(mock, openai_client):
+    if not hasattr(openai_client, "responses"):
+        pytest.skip("this openai SDK has no responses API")
     guard = priced_guard()
     mock.state.response_status = "incomplete"
     stream = openai_client.responses.create(model="gpt-4o", input="hello", stream=True)

@@ -119,7 +119,10 @@ def _target(call: _Call) -> tuple[Any, dict[str, Any]] | None:
     kw = call.kwargs
     endpoint = call.adapter.endpoint
     if call.provider == "anthropic" and endpoint in ("messages", "beta.messages"):
-        return client.messages.count_tokens, _given(kw, _ANTHROPIC_KEYS)
+        messages = client.messages
+        if not hasattr(messages, "count_tokens"):  # older SDKs have it only in beta
+            messages = client.beta.messages
+        return messages.count_tokens, _given(kw, _ANTHROPIC_KEYS)
     if call.provider != "openai":
         return None
     counter = getattr(getattr(client, "responses", None), "input_tokens", None)

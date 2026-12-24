@@ -162,7 +162,7 @@ def test_strict_scope_budget_counts_without_exact_tokens(mock, anthropic_client)
 
 
 def test_openai_responses_uses_input_tokens_endpoint(mock, openai_client):
-    if not hasattr(openai_client.responses, "input_tokens"):
+    if not hasattr(getattr(openai_client, "responses", None), "input_tokens"):
         pytest.skip("this openai SDK has no responses.input_tokens")
     guard = priced(parry.install(max_cost_usd=1000.0, exact_tokens="near_limit"), "gpt-4.1")
     mock.state.count_tokens = 42

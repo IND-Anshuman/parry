@@ -50,7 +50,9 @@ _refusal_classes: dict[str, type] = {}
 def _refuse(request: Any, exc: ParryError) -> Any:
     """Deliver parry's refusal to the caller. SDKs turn an exception from the
     transport into a connection error (and retry it), so for them the refusal
-    travels as a response that raises when the SDK checks its status."""
+    travels as a 403 that raises it once the SDK handles the status: OpenAI-style
+    SDKs call ``raise_for_status``, Anthropic's reads ``text`` for its own error.
+    ``is_success`` must not raise: newer Anthropic SDKs read it while sending."""
     if not any(name.lower().startswith("x-stainless-") for name in request.headers):
         raise exc
     lib = _library(request)
@@ -63,7 +65,7 @@ def _refuse(request: Any, exc: ParryError) -> Any:
         cls = type(
             "RefusedResponse",
             (lib.Response,),
-            {"raise_for_status": raise_for_status, "is_success": property(raise_for_status)},
+            {"raise_for_status": raise_for_status, "text": property(raise_for_status)},
         )
         _refusal_classes[lib.__name__] = cls
     response = cls(

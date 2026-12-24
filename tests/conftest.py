@@ -163,7 +163,9 @@ class Handler(BaseHTTPRequestHandler):
         body = json.loads(self.rfile.read(length) or b"{}")
         st = self.state
         with st.lock:
-            st.requests.append({"path": self.path, "body": body, "headers": dict(self.headers)})
+            st.requests.append(
+                {"path": self.path.split("?", 1)[0], "body": body, "headers": dict(self.headers)}
+            )
             failure = st.failures.popleft() if st.failures else None
             retry_after = st.retry_after
             delay = st.delays.popleft() if st.delays else st.delay

@@ -27,6 +27,10 @@ Each raises a `DeprecationWarning` once per guard. Nothing else changes in 1.5.
 - `cache_partition="scope"` gave every `guard.run()`, and every agent in one, a
   cache of its own, so agent runs never shared an answer. Runs now use their
   tenant's cache. A joined run whose tenant isn't known still shares with nobody.
+- With recent Anthropic SDKs, a call refused by `parry.http_client()` raised
+  `APIConnectionError`. It raises parry's own error again, such as `BudgetExceeded`.
+- `exact_tokens` did nothing on Anthropic SDKs that only have `count_tokens` under
+  `client.beta`, such as 0.40.
 
 ## [1.4.0] - 2026-12-22
 

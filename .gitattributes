@@ -1,0 +1,2 @@
+# The store fixtures are compared byte for byte, so Windows must not convert them.
+tests/conformance/*.json text eol=lf
