@@ -1,4 +1,4 @@
-"""parry — zero-config rate limiting, caching, and cost control for LLM calls.
+"""parry: LLM budgets that hold, with rate limiting, caching and retries.
 
     import parry
     parry.install()   # every OpenAI / Anthropic call is now guarded
@@ -15,28 +15,40 @@ from pathlib import Path
 from typing import Any, TypeVar
 
 from . import _patch, _state
+from ._alerts import BudgetAlert
 from ._backends import RedisState, SQLiteState
 from ._budget import BudgetBook, BudgetState
-from ._core import AsyncCachedRawResponse, CachedRawResponse, Parry, ParryStats, ToolReservation
+from ._call import AsyncCachedRawResponse, CachedRawResponse
 from ._errors import (
     BudgetExceeded,
+    LoopDetected,
+    NotGuarded,
     ParryError,
     RateLimited,
+    RunLimitExceeded,
     StateUnavailable,
+    UnboundedOutput,
     UnpricedModel,
 )
+from ._guard import Parry
+from ._holds import ToolReservation
 from ._parry_native import Cache, Cost, RateLimit, Retry, count_tokens, estimate_tokens
 from ._queue import RetryQueue
 from ._redact import Redactor
-
-__version__ = "1.0.1"
+from ._runs import Run
+from ._stats import ParryStats
+from ._transport import attach_to_client, detach_from_client, http_client
+from ._version import __version__ as __version__
 
 __all__ = [
     "AsyncCachedRawResponse",
+    "BudgetAlert",
     "BudgetExceeded",
     "Cache",
     "CachedRawResponse",
     "Cost",
+    "LoopDetected",
+    "NotGuarded",
     "Parry",
     "ParryError",
     "ParryStats",
@@ -45,7 +57,10 @@ __all__ = [
     "Redactor",
     "Retry",
     "RetryQueue",
+    "Run",
+    "RunLimitExceeded",
     "ToolReservation",
+    "UnboundedOutput",
     "UnpricedModel",
     "StateUnavailable",
     "BudgetState",
@@ -57,6 +72,7 @@ __all__ = [
     "doctor",
     "estimate_tokens",
     "get_guard",
+    "http_client",
     "install",
     "install_async",
     "is_installed",
@@ -85,6 +101,7 @@ def install(
     ollama: bool = True,
     mistral: bool = True,
     cohere: bool = True,
+    strict: bool = False,
     **options: Any,
 ) -> Parry:
     """Guard every supported LLM call in this process.
@@ -95,6 +112,10 @@ def install(
     safe. Pass ``openai=False`` (etc.) to opt a provider out. (AWS Bedrock is
     guarded per-client via ``parry.integrations.bedrock.guard``, not here, because
     boto3 builds its methods dynamically.)
+
+    ``strict=True`` raises :class:`NotGuarded` when an installed SDK can't be
+    hooked (a version parry does not know). The default logs a warning and leaves
+    that SDK unguarded.
 
     Safe to call more than once: methods are never wrapped twice. With no
     arguments a second call returns the guard that is already installed.
@@ -108,7 +129,6 @@ def install(
                 guard = Parry(**options)
         elif options:
             raise TypeError("pass either a Parry instance or Parry options, not both")
-        _state.global_guard = guard
         providers = tuple(
             p
             for p, on in (
@@ -123,7 +143,15 @@ def install(
             )
             if on
         )
-        _patch.apply(sync=sync, async_=async_, providers=providers)
+        hooked_before = _patch.is_installed()
+        try:
+            _patch.rescan()
+            _patch.apply(sync=sync, async_=async_, providers=providers, strict=strict)
+        except NotGuarded:
+            if not hooked_before:
+                _patch.restore()  # leave nothing half installed
+            raise
+        _state.global_guard = guard
     if _state.disabled():
         logging.getLogger("parry").warning(
             "parry: %s is set; every LLM call passes straight through to the SDK "
@@ -186,17 +214,28 @@ def storage(path: str | Path) -> Parry:
 def wrap(client: _C, guard: Parry | None = None) -> _C:
     """Guard a single client instead of the whole process. Returns the client.
 
-    Other clients are unaffected. Note that ``client.with_options(...)``
-    returns a fresh client, which needs wrapping again.
+    Other clients are unaffected. For SDKs built on ``httpx`` (OpenAI,
+    Anthropic, Groq, Together, Ollama) this also puts parry's transport on the
+    client (see :func:`http_client`): real HTTP attempts, rate-limit headers and
+    endpoints parry has no method hook for are then covered too, and so are the
+    copies ``client.with_options(...)`` returns. A client you built with your
+    own ``http_client=`` keeps its unhooked requests to itself, since other
+    clients may share it; pass ``parry.http_client()`` there instead.
     """
     guard = guard or Parry()
     _patch.bind(client, guard)
     _patch.apply()
+    if not attach_to_client(client, guard) and not _patch.knows(client):
+        logging.getLogger("parry").warning(
+            "parry: wrap() found nothing to guard on %s; its calls are NOT guarded",
+            type(client).__name__,
+        )
     return client
 
 
 def unwrap(client: _C) -> _C:
     _patch.unbind(client)
+    detach_from_client(client)
     return client
 
 

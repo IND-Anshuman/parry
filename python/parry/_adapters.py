@@ -26,6 +26,7 @@ class UsageDetail(NamedTuple):
     cached_input: int = 0
     cache_write_5m: int = 0
     cache_write_1h: int = 0
+    reasoning: int = 0  # the part of ``output`` spent on reasoning, if reported
 
     @property
     def total_input(self) -> int:
@@ -169,9 +170,24 @@ def decode_response(blob: str) -> Any:
         return construct(**json.loads(body))
 
 
+def _varies(settings: Any, seed: str, count: str) -> bool:
+    def number(name: str) -> float | None:
+        value = _get(settings, name)
+        return value if isinstance(value, (int, float)) and not isinstance(value, bool) else None
+
+    if (number(count) or 1) > 1:
+        return True
+    return (number("temperature") or 0) > 0 and number(seed) is None
+
+
 class Adapter:
     provider: str = ""
     endpoint: str = ""
+    #: The request parameter that caps output tokens (``None`` when parry does
+    #: not know one, so strict budgets can't inject or clamp it).
+    max_tokens_param: str | None = None
+    #: False for endpoints that only bill input (embeddings).
+    has_output: bool = True
 
     def model(self, kwargs: dict[str, Any]) -> str:
         model = kwargs.get("model")
@@ -179,6 +195,11 @@ class Adapter:
 
     def cacheable_request(self, kwargs: dict[str, Any]) -> bool:
         return True
+
+    def sampled(self, kwargs: dict[str, Any]) -> bool:
+        """True when the request asks for an answer that varies: a temperature
+        above 0 with no seed, or several answers at once."""
+        return _varies(kwargs, "seed", "n")
 
     def usage(self, response: Any) -> tuple[int, int] | None:
         raise NotImplementedError
@@ -196,6 +217,11 @@ class Adapter:
     def cacheable_response(self, response: Any) -> bool:
         return True
 
+    def reasoning_exhausted(self, response: Any, detail: UsageDetail) -> bool:
+        """True for an empty answer: the model hit its output limit while still
+        reasoning, so the call was billed and said nothing."""
+        return False
+
     def accumulator(self) -> StreamAccumulator:
         raise NotImplementedError
 
@@ -211,6 +237,9 @@ class StreamAccumulator:
         self.usage_detail: UsageDetail | None = None
         self.text_only = True
         self.complete = False
+        self.hit_limit = False  # the model stopped at its output limit
+        self.acted = False  # it produced something other than text (a tool call)
+        self.reasoned = False  # reasoning was seen in the stream itself
 
     def feed(self, event: Any) -> None:
         raise NotImplementedError
@@ -222,8 +251,19 @@ class StreamAccumulator:
     def output_text(self) -> str:
         return ""
 
+    def reasoning_exhausted(self) -> bool:
+        """:meth:`Adapter.reasoning_exhausted`, for a finished stream."""
+        if not self.hit_limit or self.acted or self.output_text().strip():
+            return False
+        return self.reasoned or bool(self.usage_detail and self.usage_detail.reasoning)
+
 
 # --- OpenAI chat completions --------------------------------------------------
+
+
+def _reasoning_from(u: Any, key: str) -> int:
+    """Reasoning tokens from a usage object's ``*_tokens_details``."""
+    return int(_get(_get(u, key), "reasoning_tokens", 0) or 0)
 
 
 def _cached_from(u: Any, key: str) -> int:
@@ -247,6 +287,9 @@ class OpenAIChat(Adapter):
         self.provider = provider
         self.endpoint = endpoint
         self.completion_type = completion_type
+        # OpenAI's o-series models reject ``max_tokens``; the SDK-shaped clones
+        # (groq, together, mistral) still take it.
+        self.max_tokens_param = "max_completion_tokens" if provider == "openai" else "max_tokens"
 
     @staticmethod
     def usage_detail_from(u: Any) -> UsageDetail:
@@ -255,7 +298,12 @@ class OpenAIChat(Adapter):
         prompt = int(_get(u, "prompt_tokens", 0) or 0)
         cached = _cached_from(u, "prompt_tokens_details")
         output = int(_get(u, "completion_tokens", 0) or 0)
-        return UsageDetail(max(prompt - cached, 0), output, cached_input=cached)
+        return UsageDetail(
+            max(prompt - cached, 0),
+            output,
+            cached_input=cached,
+            reasoning=_reasoning_from(u, "completion_tokens_details"),
+        )
 
     def usage(self, response: Any) -> tuple[int, int] | None:
         u = _get(response, "usage")
@@ -269,6 +317,18 @@ class OpenAIChat(Adapter):
 
     def tier(self, kwargs: dict[str, Any]) -> str:
         return "fast" if kwargs.get("service_tier") == "priority" else "standard"
+
+    def reasoning_exhausted(self, response: Any, detail: UsageDetail) -> bool:
+        choices = _get(response, "choices", None) or []
+        if not choices or not detail.reasoning:
+            return False
+        for choice in choices:
+            message = _get(choice, "message")
+            if _get(choice, "finish_reason") != "length":
+                return False
+            if _get(message, "content") or _get(message, "tool_calls"):
+                return False
+        return True
 
     def accumulator(self) -> StreamAccumulator:
         return _OpenAIChatAccumulator(self.completion_type)
@@ -305,11 +365,13 @@ class _OpenAIChatAccumulator(StreamAccumulator):
                 slot["text"].append(content)
             if _get(delta, "tool_calls") or _get(delta, "function_call") or _get(delta, "refusal"):
                 self.text_only = False
+                self.acted = True
             if _get(choice, "logprobs") is not None:
                 self.text_only = False
             finish = _get(choice, "finish_reason")
             if finish:
                 slot["finish_reason"] = finish
+                self.hit_limit = finish == "length"
 
     def output_text(self) -> str:
         return "".join("".join(c["text"]) for c in self.choices.values())
@@ -354,6 +416,7 @@ class _OpenAIChatAccumulator(StreamAccumulator):
 class OpenAIResponses(Adapter):
     provider = "openai"
     endpoint = "responses"
+    max_tokens_param = "max_output_tokens"
 
     def cacheable_request(self, kwargs: dict[str, Any]) -> bool:
         # Background responses are polled later; caching the queued stub is wrong.
@@ -365,7 +428,12 @@ class OpenAIResponses(Adapter):
         inp = int(_get(u, "input_tokens", 0) or 0)
         cached = _cached_from(u, "input_tokens_details")
         output = int(_get(u, "output_tokens", 0) or 0)
-        return UsageDetail(max(inp - cached, 0), output, cached_input=cached)
+        return UsageDetail(
+            max(inp - cached, 0),
+            output,
+            cached_input=cached,
+            reasoning=_reasoning_from(u, "output_tokens_details"),
+        )
 
     def usage(self, response: Any) -> tuple[int, int] | None:
         u = _get(response, "usage")
@@ -382,6 +450,16 @@ class OpenAIResponses(Adapter):
 
     def cacheable_response(self, response: Any) -> bool:
         return _get(response, "status", "completed") == "completed"
+
+    def reasoning_exhausted(self, response: Any, detail: UsageDetail) -> bool:
+        reason = _get(_get(response, "incomplete_details"), "reason")
+        if reason != "max_output_tokens" or not detail.reasoning:
+            return False
+        return all(
+            _get(item, "type") == "reasoning"
+            or (_get(item, "type") == "message" and not _get(item, "content"))
+            for item in _get(response, "output", None) or []
+        )
 
     def accumulator(self) -> StreamAccumulator:
         return _OpenAIResponsesAccumulator(self)
@@ -406,6 +484,10 @@ class _OpenAIResponsesAccumulator(StreamAccumulator):
     def output_text(self) -> str:
         return "".join(self.text)
 
+    def reasoning_exhausted(self) -> bool:
+        detail = self.usage_detail
+        return detail is not None and self.adapter.reasoning_exhausted(self.final, detail)
+
     def result(self) -> Any | None:
         if self.complete and self.final is not None and self.adapter.cacheable_response(self.final):
             return self.final
@@ -415,8 +497,16 @@ class _OpenAIResponsesAccumulator(StreamAccumulator):
 # --- Anthropic messages ---------------------------------------------------------
 
 
+_THINKING_BLOCKS = ("thinking", "redacted_thinking")
+
+
+def _thinking_from(u: Any) -> int:
+    return int(_get(_get(u, "output_tokens_details"), "thinking_tokens", 0) or 0)
+
+
 class AnthropicMessages(Adapter):
     provider = "anthropic"
+    max_tokens_param = "max_tokens"
 
     def __init__(self, endpoint: str = "messages", message_type: str = "anthropic.types:Message"):
         self.endpoint = endpoint
@@ -449,6 +539,7 @@ class AnthropicMessages(Adapter):
             cached_input=read,
             cache_write_5m=write_5m,
             cache_write_1h=write_1h,
+            reasoning=_thinking_from(u),
         )
 
     def usage(self, response: Any) -> tuple[int, int] | None:
@@ -464,8 +555,22 @@ class AnthropicMessages(Adapter):
     def cacheable_response(self, response: Any) -> bool:
         return _get(response, "stop_reason") != "pause_turn"
 
+    def reasoning_exhausted(self, response: Any, detail: UsageDetail) -> bool:
+        if _get(response, "stop_reason") != "max_tokens":
+            return False
+        kinds = [_get(b, "type") for b in _get(response, "content", None) or []]
+        return all(k in _THINKING_BLOCKS for k in kinds) and bool(kinds or detail.reasoning)
+
     def accumulator(self) -> StreamAccumulator:
         return _AnthropicAccumulator(self)
+
+
+_ANTHROPIC_USAGE_KEYS = (
+    "input_tokens",
+    "cache_creation_input_tokens",
+    "cache_read_input_tokens",
+    "cache_creation",
+)
 
 
 class _AnthropicAccumulator(StreamAccumulator):
@@ -478,6 +583,17 @@ class _AnthropicAccumulator(StreamAccumulator):
         self.output_tokens = 0
         self.stop_reason: str | None = None
         self.stop_sequence: str | None = None
+        self._thinking = 0
+        self._usage: dict[str, Any] = {}  # message_start usage, overlaid by message_delta
+
+    def _merge_usage(self, u: Any) -> None:
+        """Overlay the fields ``u`` reports on the usage seen so far. A newer
+        ``message_delta`` carries ``input_tokens`` but no cache fields; those
+        keep their ``message_start`` values instead of reading as zero."""
+        for key in _ANTHROPIC_USAGE_KEYS:
+            value = _get(u, key)
+            if value is not None:
+                self._usage[key] = value
 
     def feed(self, event: Any) -> None:
         kind = _get(event, "type", "")
@@ -487,13 +603,17 @@ class _AnthropicAccumulator(StreamAccumulator):
             self.message = dump(mode="json") if callable(dump) else dict(msg or {})
             u = _get(msg, "usage")
             if u is not None:
+                self._merge_usage(u)
                 self.input_tokens = self.adapter.billable_input(u)
                 self.output_tokens = int(_get(u, "output_tokens", 0) or 0)
                 self.usage_detail = self.adapter.usage_detail_from(u)
         elif kind == "content_block_start":
             block = _get(event, "content_block")
-            if _get(block, "type") != "text":
+            block_type = _get(block, "type")
+            if block_type != "text":
                 self.text_only = False
+                self.reasoned = self.reasoned or block_type in _THINKING_BLOCKS
+                self.acted = self.acted or block_type not in _THINKING_BLOCKS
             self.blocks[int(_get(event, "index", 0) or 0)] = [_get(block, "text", "") or ""]
         elif kind == "content_block_delta":
             delta = _get(event, "delta")
@@ -507,16 +627,21 @@ class _AnthropicAccumulator(StreamAccumulator):
             delta = _get(event, "delta")
             self.stop_reason = _get(delta, "stop_reason") or self.stop_reason
             self.stop_sequence = _get(delta, "stop_sequence") or self.stop_sequence
+            self.hit_limit = self.stop_reason == "max_tokens"
             u = _get(event, "usage")
             if u is not None:
+                self._thinking = _thinking_from(u) or self._thinking
                 self.output_tokens = int(_get(u, "output_tokens", 0) or 0)
                 if _get(u, "input_tokens") is not None:
-                    self.input_tokens = self.adapter.billable_input(u)
-                    self.usage_detail = self.adapter.usage_detail_from(u)
+                    self._merge_usage(u)
+                    self.input_tokens = self.adapter.billable_input(self._usage)
+                    self.usage_detail = self.adapter.usage_detail_from(self._usage)
         if self.message is not None:
             self.usage = (self.input_tokens, self.output_tokens)
             if self.usage_detail is not None:
-                self.usage_detail = self.usage_detail._replace(output=self.output_tokens)
+                self.usage_detail = self.usage_detail._replace(
+                    output=self.output_tokens, reasoning=self._thinking
+                )
 
     def output_text(self) -> str:
         return "".join("".join(parts) for parts in self.blocks.values())
@@ -553,6 +678,9 @@ class GoogleGenAI(Adapter):
     provider = "google"
     endpoint = "generate_content"
 
+    def sampled(self, kwargs: dict[str, Any]) -> bool:
+        return _varies(kwargs.get("config"), "seed", "candidate_count")
+
     @staticmethod
     def usage_detail_from(u: Any) -> UsageDetail:
         # Gemini's prompt_token_count already includes cached context, so split
@@ -562,7 +690,9 @@ class GoogleGenAI(Adapter):
         cached = int(_get(u, "cached_content_token_count", 0) or 0)
         candidates = int(_get(u, "candidates_token_count", 0) or 0)
         thoughts = int(_get(u, "thoughts_token_count", 0) or 0)
-        return UsageDetail(max(prompt - cached, 0), candidates + thoughts, cached_input=cached)
+        return UsageDetail(
+            max(prompt - cached, 0), candidates + thoughts, cached_input=cached, reasoning=thoughts
+        )
 
     def usage(self, response: Any) -> tuple[int, int] | None:
         u = _get(response, "usage_metadata")
@@ -575,8 +705,23 @@ class GoogleGenAI(Adapter):
         u = _get(response, "usage_metadata")
         return None if u is None else self.usage_detail_from(u)
 
+    def reasoning_exhausted(self, response: Any, detail: UsageDetail) -> bool:
+        hit_limit, answered = _google_outcome(response)
+        return hit_limit and not answered and detail.reasoning > 0
+
     def accumulator(self) -> StreamAccumulator:
         return _GoogleAccumulator()
+
+
+def _google_outcome(response: Any) -> tuple[bool, bool]:
+    """``(stopped at the output limit, produced an answer)`` over the candidates."""
+    hit_limit = answered = False
+    for cand in _get(response, "candidates", None) or []:
+        reason = _get(cand, "finish_reason")
+        hit_limit = hit_limit or str(getattr(reason, "value", reason)) == "MAX_TOKENS"
+        for part in _get(_get(cand, "content"), "parts", None) or []:
+            answered = answered or not _get(part, "thought")
+    return hit_limit, answered
 
 
 class _GoogleAccumulator(StreamAccumulator):
@@ -591,6 +736,9 @@ class _GoogleAccumulator(StreamAccumulator):
             text = None
         if text:
             self.text_parts.append(text)
+        hit_limit, answered = _google_outcome(chunk)
+        self.hit_limit = self.hit_limit or hit_limit
+        self.acted = self.acted or answered
         u = _get(chunk, "usage_metadata")
         if u is not None:
             detail = GoogleGenAI.usage_detail_from(u)
@@ -619,6 +767,9 @@ class Ollama(Adapter):
 
     provider = "ollama"
     endpoint = "chat"
+
+    def sampled(self, kwargs: dict[str, Any]) -> bool:
+        return _varies(kwargs.get("options"), "seed", "n")
 
     @staticmethod
     def usage_detail_from(resp: Any) -> UsageDetail:
@@ -669,6 +820,9 @@ class MistralChat(OpenAIChat):
     """Mistral's chat surface. Usage is OpenAI-shaped (``.usage.prompt_tokens`` /
     ``.completion_tokens``) so the parsing is inherited; only the method names
     (``complete`` / ``stream``) and the stream chunk wrapper differ."""
+
+    def sampled(self, kwargs: dict[str, Any]) -> bool:
+        return _varies(kwargs, "random_seed", "n")
 
     def __init__(self) -> None:
         super().__init__(provider="mistral", endpoint="chat.completions")

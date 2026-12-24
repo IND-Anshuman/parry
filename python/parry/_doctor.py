@@ -11,7 +11,7 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
-    from ._core import ParryStats
+    from ._stats import ParryStats
     from ._storage import LedgerHealth, SpendSummary
 
 # Levels, worst last. A "warn" is actionable; "info" is worth knowing; "ok"
@@ -25,6 +25,7 @@ MIN_LOOKUPS_FOR_CACHE = 20
 LOW_CACHE_HIT_RATE = 0.20
 HIGH_ESTIMATED_FRACTION = 0.25
 SPEND_CONCENTRATION = 0.90
+HIGH_REASONING_SHARE = 0.50
 
 
 @dataclass(frozen=True)
@@ -109,6 +110,27 @@ def diagnose_stats(stats: ParryStats) -> list[Finding]:
                 f"{stats.unpriced_requests} requests used a model with no known price.",
                 "Their cost is recorded as $0 and ignored by max_cost_usd. Add a price with "
                 "guard.set_pricing(...), or sync the table (scripts/sync_pricing.py).",
+            )
+        )
+
+    if stats.reasoning_exhausted:
+        out.append(
+            Finding(
+                "warn",
+                "reasoning.exhausted",
+                f"{stats.reasoning_exhausted} responses came back empty: reasoning used the "
+                "whole output allowance.",
+                "You paid for them. Raise max_tokens (max_completion_tokens, "
+                "max_output_tokens), or lower the reasoning effort.",
+            )
+        )
+    if stats.output_tokens and stats.reasoning_tokens >= HIGH_REASONING_SHARE * stats.output_tokens:
+        out.append(
+            Finding(
+                "info",
+                "reasoning.share",
+                f"{stats.reasoning_tokens / stats.output_tokens:.0%} of output tokens were "
+                "reasoning, billed at the output price.",
             )
         )
 

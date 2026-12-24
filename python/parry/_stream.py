@@ -18,6 +18,7 @@ import contextlib
 from collections.abc import AsyncIterator, Callable, Iterator
 from typing import Any
 
+from . import _state
 from ._adapters import StreamAccumulator
 
 Finish = Callable[[StreamAccumulator], None]
@@ -67,11 +68,15 @@ async def _abort_async(source: Any, close: Callable[[], Any]) -> None:
 
 
 def instrument_stream(
-    stream: Any, acc: StreamAccumulator, finish: Finish, on_feed: OnFeed | None = None
+    stream: Any,
+    acc: StreamAccumulator,
+    finish: Finish,
+    on_feed: OnFeed | None = None,
+    call: Any = None,
 ) -> Any:
     source = getattr(stream, "_iterator", None)
     if source is None or not hasattr(source, "__next__"):
-        return StreamWrapper(stream, acc, finish, on_feed)
+        return StreamWrapper(stream, acc, finish, on_feed, call)
     complete = _Completion(acc, finish)
     original_close = stream.close
 
@@ -103,11 +108,15 @@ def instrument_stream(
 
 
 def instrument_async_stream(
-    stream: Any, acc: StreamAccumulator, finish: Finish, on_feed: OnFeed | None = None
+    stream: Any,
+    acc: StreamAccumulator,
+    finish: Finish,
+    on_feed: OnFeed | None = None,
+    call: Any = None,
 ) -> Any:
     source = getattr(stream, "_iterator", None)
     if source is None or not hasattr(source, "__anext__"):
-        return AsyncStreamWrapper(stream, acc, finish, on_feed)
+        return AsyncStreamWrapper(stream, acc, finish, on_feed, call)
     complete = _Completion(acc, finish)
     original_close = stream.close
 
@@ -142,15 +151,23 @@ def instrument_async_stream(
 
 
 class _Proxy:
-    __slots__ = ("_parry_stream", "_parry_acc", "_parry_complete", "_parry_on_feed")
+    __slots__ = ("_parry_stream", "_parry_acc", "_parry_complete", "_parry_on_feed", "_parry_call")
 
     def __init__(
-        self, stream: Any, acc: StreamAccumulator, finish: Finish, on_feed: OnFeed | None = None
+        self,
+        stream: Any,
+        acc: StreamAccumulator,
+        finish: Finish,
+        on_feed: OnFeed | None = None,
+        call: Any = None,
     ) -> None:
         object.__setattr__(self, "_parry_stream", stream)
         object.__setattr__(self, "_parry_acc", acc)
         object.__setattr__(self, "_parry_complete", _Completion(acc, finish))
         object.__setattr__(self, "_parry_on_feed", on_feed)
+        # Some SDKs send the request only when the stream is first read, so the
+        # call stays marked as current while an item is fetched.
+        object.__setattr__(self, "_parry_call", call)
 
     @property  # type: ignore[misc]
     def __class__(self) -> type:  # lets plain isinstance() checks see the SDK type
@@ -173,6 +190,7 @@ class StreamWrapper(_Proxy):
         return self
 
     def __next__(self) -> Any:
+        token = _state.current_call.set(self._parry_call)
         try:
             item = next(self._parry_stream)
         except StopIteration:
@@ -181,6 +199,8 @@ class StreamWrapper(_Proxy):
         except BaseException:
             self._parry_complete(False)
             raise
+        finally:
+            _state.current_call.reset(token)
         self._parry_acc.feed(item)
         if self._parry_on_feed is not None:
             try:
@@ -212,6 +232,7 @@ class AsyncStreamWrapper(_Proxy):
         return self
 
     async def __anext__(self) -> Any:
+        token = _state.current_call.set(self._parry_call)
         try:
             item = await self._parry_stream.__anext__()
         except StopAsyncIteration:
@@ -220,6 +241,8 @@ class AsyncStreamWrapper(_Proxy):
         except BaseException:
             self._parry_complete(False)
             raise
+        finally:
+            _state.current_call.reset(token)
         self._parry_acc.feed(item)
         if self._parry_on_feed is not None:
             try:

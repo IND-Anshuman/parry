@@ -31,6 +31,7 @@ from ._adapters import (
     Adapter,
     openai_shaped_adapter,
 )
+from ._errors import NotGuarded
 
 log = logging.getLogger("parry")
 
@@ -170,16 +171,17 @@ def _build_targets() -> tuple[_Target, ...]:
             targets.append(
                 _Target("mistral", module, "Chat", MISTRAL_CHAT, is_async, method, is_stream)
             )
-    # Cohere: chat()/chat_stream() on the sync and async base clients.
-    for cls_name, is_async in (("BaseCohere", False), ("AsyncBaseCohere", True)):
-        targets.append(
-            _Target("cohere", "cohere.base_client", cls_name, COHERE_CHAT, is_async, "chat")
-        )
-        targets.append(
-            _Target(
-                "cohere", "cohere.base_client", cls_name, COHERE_CHAT, is_async, "chat_stream", True
+    # Cohere: chat()/chat_stream() on the v1 base clients, and on the v2 clients
+    # (ClientV2 inherits V2Client's own chat methods, not BaseCohere's).
+    for module, sync_cls, async_cls in (
+        ("cohere.base_client", "BaseCohere", "AsyncBaseCohere"),
+        ("cohere.v2.client", "V2Client", "AsyncV2Client"),
+    ):
+        for cls_name, is_async in ((sync_cls, False), (async_cls, True)):
+            targets.append(_Target("cohere", module, cls_name, COHERE_CHAT, is_async, "chat"))
+            targets.append(
+                _Target("cohere", module, cls_name, COHERE_CHAT, is_async, "chat_stream", True)
             )
-        )
     return tuple(targets)
 
 
@@ -245,29 +247,73 @@ def _make_async(
         finally:
             _state.inside.reset(token)
 
+    if inspect.isasyncgenfunction(original):
+        # An async-generator method (Cohere's ``chat_stream``) is consumed with a
+        # bare ``async for``; a coroutine hook would force callers to ``await`` it.
+        # Keep the calling convention: an async generator that drives the metered
+        # stream.
+        inner = hook
+
+        @functools.wraps(original)
+        async def hook(self: Any, *args: Any, **kwargs: Any) -> Any:  # noqa: F811
+            stream = await inner(self, *args, **kwargs)
+            try:
+                async for event in stream:
+                    yield event
+            finally:
+                close = getattr(stream, "aclose", None)
+                if close is not None:
+                    await close()
+
     hook.__parry_original__ = original  # type: ignore[attr-defined]
     return hook
 
 
-def _load(module: str, cls_name: str, method: str) -> type | None:
-    try:
-        mod = importlib.import_module(module)
-    except ImportError:
+# Modules that failed to import. Python doesn't remember those, and looking for
+# all the absent SDKs again takes tens of milliseconds, on every ``with Parry():``.
+_missing: set[str] = set()
+
+
+def rescan() -> None:
+    """Look for absent SDKs again on the next :func:`apply`. ``parry.install()``
+    calls this, for an SDK installed while the process runs (a notebook)."""
+    _missing.clear()
+
+
+def _import(module: str) -> Any:
+    if module in _missing:
         return None
-    cls = getattr(mod, cls_name, None)
+    try:
+        return importlib.import_module(module)
+    except ImportError:
+        _missing.add(module)
+        return None
+
+
+def _load(module: str, cls_name: str, method: str) -> type | None:
+    mod = _import(module)
+    cls = getattr(mod, cls_name, None) if mod is not None else None
     return cls if isinstance(cls, type) and hasattr(cls, method) else None
 
 
 def apply(
-    *, sync: bool = True, async_: bool = True, providers: tuple[str, ...] | None = None
+    *,
+    sync: bool = True,
+    async_: bool = True,
+    providers: tuple[str, ...] | None = None,
+    strict: bool = False,
 ) -> list[str]:
     """Hook every available SDK method. Returns the names that are hooked.
 
     ``providers=None`` means every provider parry knows (:data:`ALL_PROVIDERS`).
+    ``strict`` raises :class:`NotGuarded` for an installed SDK that can't be
+    hooked, where the default only logs a warning.
     """
     if providers is None:
         providers = ALL_PROVIDERS
     hooked: list[str] = []
+    present: set[str] = set()  # providers whose SDK imports
+    covered: set[str] = set()  # providers with at least one hooked method
     with _state.lock:
         for t in TARGETS:
             if (
@@ -276,9 +322,12 @@ def apply(
                 or (not t.is_async and not sync)
             ):
                 continue
+            if _import(t.module) is not None:
+                present.add(t.provider)
             cls = _load(t.module, t.cls_name, t.method)
             if cls is None:
                 continue
+            covered.add(t.provider)
             current = cls.__dict__.get(t.method)
             if current is None:
                 continue
@@ -300,6 +349,18 @@ def apply(
                 _applied[(cls, t.method)] = current
                 log.debug("parry: hooked %s.%s.%s", cls.__module__, cls.__qualname__, t.method)
             hooked.append(f"{t.module}.{t.cls_name}.{t.method}")
+    missed = tuple(sorted(present - covered))
+    if missed and strict:
+        raise NotGuarded(missed)
+    for provider in missed:
+        # The SDK is installed but none of its known methods is where parry
+        # expects it (a renamed class, a moved module): calls through it would
+        # skip caching, rate limits and the budget without any sign.
+        log.warning(
+            "parry: the %s SDK is installed but none of its methods could be "
+            "hooked (unsupported SDK version?). Its calls are NOT guarded.",
+            provider,
+        )
     return hooked
 
 
@@ -331,6 +392,12 @@ def unbind(client: Any) -> None:
     if hasattr(client, _state.CLIENT_ATTR):
         delattr(client, _state.CLIENT_ATTR)
     _bound.pop(client, None)
+
+
+def knows(client: Any) -> bool:
+    """True when ``client`` comes from an SDK parry has hooks for."""
+    packages = {t.module.partition(".")[0] for t in TARGETS}
+    return any(c.__module__.partition(".")[0] in packages for c in type(client).__mro__)
 
 
 def has_bound_clients(guard: Any) -> bool:
