@@ -202,6 +202,10 @@ pub struct ModelPricing {
     pub provider: &'static str,
     pub model: &'static str,
     pub pricing: Pricing,
+    /// Largest completion the model can produce (LiteLLM `max_output_tokens`).
+    pub max_output: Option<u64>,
+    /// Largest prompt the model accepts (LiteLLM `max_input_tokens`).
+    pub context_window: Option<u64>,
 }
 
 const fn p(provider: &'static str, model: &'static str, pricing: Pricing) -> ModelPricing {
@@ -209,6 +213,63 @@ const fn p(provider: &'static str, model: &'static str, pricing: Pricing) -> Mod
         provider,
         model,
         pricing,
+        max_output: None,
+        context_window: None,
+    }
+}
+
+/// A model's token limits. Either half may be unknown.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Limits {
+    pub max_output: Option<u64>,
+    pub context_window: Option<u64>,
+}
+
+impl Limits {
+    fn is_empty(&self) -> bool {
+        self.max_output.is_none() && self.context_window.is_none()
+    }
+}
+
+/// A pricing row loaded at runtime (`Cost.load_refreshed`). It sits below the
+/// hand-curated rows on a tie and above the compiled-in generated rows.
+#[derive(Clone, Debug)]
+pub struct RefreshedRow {
+    pub provider: String,
+    pub model: String,
+    pub pricing: Pricing,
+    pub limits: Limits,
+}
+
+/// A borrowed view over a row from any static or refreshed tier.
+#[derive(Clone, Copy)]
+struct RowRef<'a> {
+    provider: &'a str,
+    model: &'a str,
+    pricing: Pricing,
+    limits: Limits,
+}
+
+impl<'a> RowRef<'a> {
+    fn from_static(row: &'a ModelPricing) -> Self {
+        Self {
+            provider: row.provider,
+            model: row.model,
+            pricing: row.pricing,
+            limits: Limits {
+                max_output: row.max_output,
+                context_window: row.context_window,
+            },
+        }
+    }
+
+    fn from_refreshed(row: &'a RefreshedRow) -> Self {
+        Self {
+            provider: &row.provider,
+            model: &row.model,
+            pricing: row.pricing,
+            limits: row.limits,
+        }
     }
 }
 
@@ -328,42 +389,48 @@ pub(crate) fn prefix_matches(model: &str, prefix: &str) -> bool {
     }
 }
 
-/// Best static match as `(matched prefix length, pricing)`. Hand-curated rows
-/// in `PRICING` are searched alongside the LiteLLM-synced rows in `GENERATED`;
-/// on an equal-length prefix the hand-curated row wins, so a sync can add
-/// breadth without ever overwriting a row parry maintains more accurately.
-fn best_match<'a>(
+/// Best static match across the three non-user tiers. The longest matching
+/// prefix wins; on an equal length the hand-curated row beats a refreshed row
+/// and a refreshed row beats a compiled-in generated row, so a sync can add
+/// breadth without overwriting a row parry maintains more accurately. With
+/// `need_limits`, only rows that carry a limit are considered.
+fn best_row<'a>(
     m: &str,
     hand: &'a [ModelPricing],
     generated: &'a [ModelPricing],
-) -> Option<&'a ModelPricing> {
-    let longest = |rows: &'a [ModelPricing]| {
-        rows.iter()
-            .filter(|row| prefix_matches(m, row.model))
-            .max_by_key(|row| row.model.len())
-    };
-    match (longest(hand), longest(generated)) {
-        // Equal-length prefix: the hand-curated row wins.
-        (Some(h), Some(g)) => Some(if h.model.len() >= g.model.len() { h } else { g }),
-        (Some(h), None) => Some(h),
-        (None, Some(g)) => Some(g),
-        (None, None) => None,
+    refreshed: &'a [RefreshedRow],
+    need_limits: bool,
+) -> Option<RowRef<'a>> {
+    // (prefix length, tier rank, row); rank: hand 3, refreshed 2, generated 1.
+    let mut best: Option<(usize, u8, RowRef<'a>)> = None;
+    {
+        let mut consider = |rank: u8, row: RowRef<'a>| {
+            if !prefix_matches(m, row.model) || (need_limits && row.limits.is_empty()) {
+                return;
+            }
+            let key = (row.model.len(), rank);
+            if best.as_ref().is_none_or(|(l, r, _)| key >= (*l, *r)) {
+                best = Some((key.0, key.1, row));
+            }
+        };
+        for row in generated {
+            consider(1, RowRef::from_static(row));
+        }
+        for row in refreshed {
+            consider(2, RowRef::from_refreshed(row));
+        }
+        for row in hand {
+            consider(3, RowRef::from_static(row));
+        }
     }
-}
-
-fn best_static(model: &str) -> Option<(usize, Pricing)> {
-    let m = canonical_model(model);
-    best_match(m, PRICING, crate::pricing_generated::GENERATED).map(|row| {
-        (
-            row.model.len(),
-            row.pricing.with_provider_tiers(row.provider),
-        )
-    })
+    best.map(|(_, _, row)| row)
 }
 
 #[cfg(test)]
 pub fn lookup_static(model: &str) -> Option<Pricing> {
-    best_static(model).map(|(_, p)| p)
+    let m = canonical_model(model);
+    best_row(m, PRICING, crate::pricing_generated::GENERATED, &[], false)
+        .map(|row| row.pricing.with_provider_tiers(row.provider))
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -391,40 +458,137 @@ impl Totals {
     }
 }
 
+/// The memoised answer for one model name.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+struct Resolved {
+    pricing: Option<Pricing>,
+    limits: Option<Limits>,
+}
+
+/// The memo is cleared when it reaches this many models, so a caller that
+/// sends endless distinct model names cannot grow it without bound.
+const MEMO_CAP: usize = 4096;
+
 #[derive(Default)]
 pub struct Ledger {
+    /// User tier: prices set by `set_pricing` / `set_pricing_full`.
     overrides: RwLock<HashMap<String, Pricing>>,
+    /// User tier: limits set by `set_limits`.
+    user_limits: RwLock<HashMap<String, Limits>>,
+    /// Refreshed tier: rows loaded at runtime from the upstream table.
+    refreshed: RwLock<Vec<RefreshedRow>>,
+    /// Per-model resolved price and limits. A synced table has thousands of
+    /// rows and lookup is linear, so each model is resolved once. Every
+    /// writer holds this lock while it changes a tier and clears the memo, so
+    /// a reader can never store an answer computed from the old tiers.
+    memo: Mutex<HashMap<String, Resolved>>,
     state: Mutex<(Totals, HashMap<String, Totals>)>,
 }
 
 impl Ledger {
-    /// Overrides and the static table compete on prefix length, overrides
+    fn resolved(&self, model: &str) -> Resolved {
+        let mut memo = self.memo.lock();
+        if let Some(hit) = memo.get(model) {
+            return *hit;
+        }
+        let r = self.resolve_in(model, PRICING, crate::pricing_generated::GENERATED);
+        if memo.len() >= MEMO_CAP {
+            memo.clear();
+        }
+        memo.insert(model.to_owned(), r);
+        r
+    }
+
+    /// Resolve without the memo, against explicit static tables. The user
+    /// tier and the static tiers compete on prefix length, the user tier
     /// winning ties, so overriding `gpt-4o` does not reprice `gpt-4o-mini`.
-    pub fn pricing(&self, model: &str) -> Option<Pricing> {
-        let fallback = best_static(model);
-        let overrides = self.overrides.read();
-        if overrides.is_empty() {
-            return fallback.map(|(_, p)| p);
-        }
-        if let Some(exact) = overrides.get(model) {
-            return Some(*exact);
-        }
+    fn resolve_in(
+        &self,
+        model: &str,
+        hand: &[ModelPricing],
+        generated: &[ModelPricing],
+    ) -> Resolved {
         let m = canonical_model(model);
-        let custom = overrides
-            .iter()
-            .filter(|(k, _)| prefix_matches(m, k))
-            .max_by_key(|(k, _)| k.len())
-            .map(|(k, v)| (k.len(), *v));
-        match (custom, fallback) {
-            (Some((cl, c)), Some((sl, _))) if cl >= sl => Some(c),
-            (Some(_), Some((_, s))) => Some(s),
-            (Some((_, c)), None) => Some(c),
-            (None, s) => s.map(|(_, p)| p),
-        }
+        let refreshed = self.refreshed.read();
+
+        let static_price = best_row(m, hand, generated, &refreshed, false)
+            .map(|r| (r.model.len(), r.pricing.with_provider_tiers(r.provider)));
+        let overrides = self.overrides.read();
+        let pricing = if let Some(exact) = overrides.get(model) {
+            Some(*exact)
+        } else {
+            let custom = overrides
+                .iter()
+                .filter(|(k, _)| prefix_matches(m, k))
+                .max_by_key(|(k, _)| k.len())
+                .map(|(k, v)| (k.len(), *v));
+            match (custom, static_price) {
+                (Some((cl, c)), Some((sl, _))) if cl >= sl => Some(c),
+                (Some(_), Some((_, s))) => Some(s),
+                (Some((_, c)), None) => Some(c),
+                (None, s) => s.map(|(_, p)| p),
+            }
+        };
+
+        // Limits match on their own, among rows that carry a limit, so a
+        // model whose price row has no limits still finds its family's.
+        let static_limits =
+            best_row(m, hand, generated, &refreshed, true).map(|r| (r.model.len(), r.limits));
+        let user_limits = self.user_limits.read();
+        let limits = if let Some(exact) = user_limits.get(model) {
+            Some(*exact)
+        } else {
+            let custom = user_limits
+                .iter()
+                .filter(|(k, _)| prefix_matches(m, k))
+                .max_by_key(|(k, _)| k.len())
+                .map(|(k, v)| (k.len(), *v));
+            match (custom, static_limits) {
+                (Some((cl, c)), Some((sl, _))) if cl >= sl => Some(c),
+                (Some(_), Some((_, s))) => Some(s),
+                (Some((_, c)), None) => Some(c),
+                (None, s) => s.map(|(_, l)| l),
+            }
+        };
+        Resolved { pricing, limits }
+    }
+
+    pub fn pricing(&self, model: &str) -> Option<Pricing> {
+        self.resolved(model).pricing
+    }
+
+    /// `(max_output_tokens, context_window)` for a model, or None.
+    pub fn limits(&self, model: &str) -> Option<Limits> {
+        self.resolved(model).limits
     }
 
     pub fn set_pricing(&self, model: &str, pricing: Pricing) {
+        let mut memo = self.memo.lock();
         self.overrides.write().insert(model.to_owned(), pricing);
+        memo.clear();
+    }
+
+    /// Set a user-tier limit row. Both halves `None` removes the row.
+    pub fn set_limits(&self, model: &str, limits: Limits) {
+        let mut memo = self.memo.lock();
+        {
+            let mut rows = self.user_limits.write();
+            if limits.is_empty() {
+                rows.remove(model);
+            } else {
+                rows.insert(model.to_owned(), limits);
+            }
+        }
+        memo.clear();
+    }
+
+    /// Replace the refreshed tier. Returns the number of rows loaded.
+    pub fn load_refreshed(&self, rows: Vec<RefreshedRow>) -> usize {
+        let n = rows.len();
+        let mut memo = self.memo.lock();
+        *self.refreshed.write() = rows;
+        memo.clear();
+        n
     }
 
     pub fn compute(&self, model: &str, input: u64, output: u64) -> Option<f64> {
@@ -516,6 +680,69 @@ fn totals_dict<'py>(py: Python<'py>, t: &Totals) -> PyResult<Bound<'py, PyDict>>
     d.set_item("unpriced_requests", t.unpriced_requests)?;
     d.set_item("estimated_requests", t.estimated_requests)?;
     Ok(d)
+}
+
+fn row_err(key: &str, what: &str) -> PyErr {
+    PyValueError::new_err(format!("refreshed pricing row: {key} {what}"))
+}
+
+fn row_str(d: &Bound<'_, PyDict>, key: &str) -> PyResult<String> {
+    match d.get_item(key)? {
+        Some(v) if !v.is_none() => v.extract().map_err(|_| row_err(key, "must be a string")),
+        _ => Err(row_err(key, "is required")),
+    }
+}
+
+fn row_f64(d: &Bound<'_, PyDict>, key: &str) -> PyResult<Option<f64>> {
+    match d.get_item(key)? {
+        Some(v) if !v.is_none() => {
+            let x: f64 = v.extract().map_err(|_| row_err(key, "must be a number"))?;
+            if x.is_finite() && x >= 0.0 {
+                Ok(Some(x))
+            } else {
+                Err(row_err(key, "must be finite and non-negative"))
+            }
+        }
+        _ => Ok(None),
+    }
+}
+
+fn row_u64(d: &Bound<'_, PyDict>, key: &str) -> PyResult<Option<u64>> {
+    match d.get_item(key)? {
+        Some(v) if !v.is_none() => v
+            .extract()
+            .map(Some)
+            .map_err(|_| row_err(key, "must be a non-negative integer")),
+        _ => Ok(None),
+    }
+}
+
+/// One `map_entry`-shaped dict -> a refreshed row. `input` and `output` are
+/// required; `long_input` and `long_output` default to them.
+fn parse_refreshed(d: &Bound<'_, PyDict>) -> PyResult<RefreshedRow> {
+    let input = row_f64(d, "input")?.ok_or_else(|| row_err("input", "is required"))?;
+    let output = row_f64(d, "output")?.ok_or_else(|| row_err("output", "is required"))?;
+    let pricing = Pricing::full(
+        input,
+        output,
+        row_u64(d, "long_threshold")?,
+        row_f64(d, "long_input")?.unwrap_or(input),
+        row_f64(d, "long_output")?.unwrap_or(output),
+        row_f64(d, "cached_input")?,
+        row_f64(d, "cache_write_5m")?,
+        row_f64(d, "cache_write_1h")?,
+        row_f64(d, "batch")?,
+        row_f64(d, "fast")?,
+    );
+    Ok(RefreshedRow {
+        provider: row_str(d, "provider")?,
+        model: row_str(d, "model")?,
+        pricing,
+        limits: Limits {
+            max_output: row_u64(d, "max_output")?,
+            context_window: row_u64(d, "context_window")?,
+        },
+    })
 }
 
 /// Pricing lookup plus a running spend ledger.
@@ -626,6 +853,119 @@ impl PyCost {
         Ok(())
     }
 
+    /// Override or add pricing with every tier spelled out (user tier, the
+    /// same tier as `set_pricing`). `long_input_per_million` and
+    /// `long_output_per_million` default to the base rates. With `provider`,
+    /// tier rates left unset are filled from that provider's standard ratios
+    /// ("openai" or "anthropic"); without it they stay unmodelled and bill at
+    /// the standard input rate.
+    #[pyo3(signature = (
+        model,
+        input_per_million,
+        output_per_million,
+        *,
+        long_context_threshold = None,
+        long_input_per_million = None,
+        long_output_per_million = None,
+        cached_input_per_million = None,
+        cache_write_5m_per_million = None,
+        cache_write_1h_per_million = None,
+        batch_multiplier = None,
+        fast_multiplier = None,
+        provider = None,
+    ))]
+    #[allow(clippy::too_many_arguments)]
+    fn set_pricing_full(
+        &self,
+        model: &str,
+        input_per_million: f64,
+        output_per_million: f64,
+        long_context_threshold: Option<u64>,
+        long_input_per_million: Option<f64>,
+        long_output_per_million: Option<f64>,
+        cached_input_per_million: Option<f64>,
+        cache_write_5m_per_million: Option<f64>,
+        cache_write_1h_per_million: Option<f64>,
+        batch_multiplier: Option<f64>,
+        fast_multiplier: Option<f64>,
+        provider: Option<&str>,
+    ) -> PyResult<()> {
+        let all = [
+            Some(input_per_million),
+            Some(output_per_million),
+            long_input_per_million,
+            long_output_per_million,
+            cached_input_per_million,
+            cache_write_5m_per_million,
+            cache_write_1h_per_million,
+            batch_multiplier,
+            fast_multiplier,
+        ];
+        if all.iter().flatten().any(|x| !x.is_finite() || *x < 0.0) {
+            return Err(PyValueError::new_err(
+                "prices and multipliers must be finite and non-negative",
+            ));
+        }
+        let mut pricing = Pricing::full(
+            input_per_million,
+            output_per_million,
+            long_context_threshold,
+            long_input_per_million.unwrap_or(input_per_million),
+            long_output_per_million.unwrap_or(output_per_million),
+            cached_input_per_million,
+            cache_write_5m_per_million,
+            cache_write_1h_per_million,
+            batch_multiplier,
+            fast_multiplier,
+        );
+        if let Some(provider) = provider {
+            pricing = pricing.with_provider_tiers(provider);
+        }
+        self.inner.set_pricing(model, pricing);
+        Ok(())
+    }
+
+    /// Set a model's token limits (user tier). Passing neither removes the
+    /// override.
+    #[pyo3(signature = (model, max_output_tokens = None, context_window = None))]
+    fn set_limits(
+        &self,
+        model: &str,
+        max_output_tokens: Option<u64>,
+        context_window: Option<u64>,
+    ) -> PyResult<()> {
+        if max_output_tokens == Some(0) || context_window == Some(0) {
+            return Err(PyValueError::new_err("limits must be positive"));
+        }
+        self.inner.set_limits(
+            model,
+            Limits {
+                max_output: max_output_tokens,
+                context_window,
+            },
+        );
+        Ok(())
+    }
+
+    /// `(max_output_tokens, context_window)` for a model, or None when no row
+    /// that matches it carries a limit. Either half may be None.
+    fn limits(&self, model: &str) -> Option<(Option<u64>, Option<u64>)> {
+        self.inner
+            .limits(model)
+            .map(|l| (l.max_output, l.context_window))
+    }
+
+    /// Replace the refreshed pricing tier with `rows` (dicts shaped like the
+    /// output of `parry._pricing.map_entry`) and return the row count. The
+    /// swap is all or nothing: a malformed row raises and changes nothing.
+    fn load_refreshed(&self, rows: Vec<Bound<'_, PyDict>>) -> PyResult<usize> {
+        let mut parsed = Vec::with_capacity(rows.len());
+        for row in &rows {
+            parsed.push(parse_refreshed(row)?);
+        }
+        Ok(self.inner.load_refreshed(parsed))
+    }
+
     /// Record a completed call with a full token breakdown and pricing tier.
     /// Returns the cost charged (None if the model is unpriced).
     #[pyo3(signature = (
@@ -726,6 +1066,8 @@ impl PyCost {
             )?;
             d.set_item("batch_multiplier", pricing.batch_multiplier)?;
             d.set_item("fast_multiplier", pricing.fast_multiplier)?;
+            d.set_item("max_output_tokens", row.max_output)?;
+            d.set_item("context_window", row.context_window)?;
             list.append(d)?;
         }
         Ok(list)
@@ -850,7 +1192,7 @@ mod tests {
         ];
         // Hand wins the tie on gpt-4o.
         assert_eq!(
-            best_match("gpt-4o", &hand, &generated)
+            best_row("gpt-4o", &hand, &generated, &[], false)
                 .unwrap()
                 .pricing
                 .input_per_million,
@@ -858,7 +1200,7 @@ mod tests {
         );
         // Gap filled from the generated table.
         assert_eq!(
-            best_match("gemini-3-pro", &hand, &generated)
+            best_row("gemini-3-pro", &hand, &generated, &[], false)
                 .unwrap()
                 .pricing
                 .input_per_million,
@@ -866,14 +1208,14 @@ mod tests {
         );
         // Longer generated prefix beats the shorter hand prefix.
         assert_eq!(
-            best_match("gpt-4o-audio-preview", &hand, &generated)
+            best_row("gpt-4o-audio-preview", &hand, &generated, &[], false)
                 .unwrap()
                 .pricing
                 .input_per_million,
             40.0
         );
         // No match anywhere.
-        assert!(best_match("no-such-model", &hand, &generated).is_none());
+        assert!(best_row("no-such-model", &hand, &generated, &[], false).is_none());
     }
 
     #[test]
@@ -1020,5 +1362,156 @@ mod tests {
         assert!(close(l.compute("my-finetune", 1_000_000, 0).unwrap(), 7.0));
         // Unrelated models still use the table.
         assert!(close(l.compute("gpt-4o-mini", 1_000_000, 0).unwrap(), 0.15));
+    }
+
+    fn with_limits(mut row: ModelPricing, max_output: u64, context_window: u64) -> ModelPricing {
+        row.max_output = Some(max_output);
+        row.context_window = Some(context_window);
+        row
+    }
+
+    fn refreshed(model: &str, input: f64, output: f64, limits: Limits) -> RefreshedRow {
+        RefreshedRow {
+            provider: "test".to_owned(),
+            model: model.to_owned(),
+            pricing: Pricing::flat(input, output),
+            limits,
+        }
+    }
+
+    #[test]
+    fn limits_come_from_longest_row_with_limits() {
+        let hand = [p("openai", "gpt-4o-mini", Pricing::flat(0.15, 0.60))];
+        let generated = [
+            with_limits(
+                p("openai", "gpt-4o", Pricing::flat(2.5, 10.0)),
+                16384,
+                128_000,
+            ),
+            with_limits(
+                p("openai", "gpt-4o-audio", Pricing::flat(40.0, 80.0)),
+                1000,
+                2000,
+            ),
+        ];
+        let l = Ledger::default();
+        // The hand row has the longer price match but no limits, so the limits
+        // come from the longest row that carries any.
+        let r = l.resolve_in("gpt-4o-mini-2024-07-18", &hand, &generated);
+        assert_eq!(r.pricing.unwrap().input_per_million, 0.15);
+        assert_eq!(
+            r.limits,
+            Some(Limits {
+                max_output: Some(16384),
+                context_window: Some(128_000)
+            })
+        );
+        let r = l.resolve_in("gpt-4o-audio-preview", &hand, &generated);
+        assert_eq!(r.limits.unwrap().max_output, Some(1000));
+        assert!(l.resolve_in("no-such", &hand, &generated).limits.is_none());
+        // Real tables: a hand-only model has no limits.
+        assert!(l.limits("my-unknown-model").is_none());
+    }
+
+    #[test]
+    fn refreshed_rows_lose_ties_to_hand_rows() {
+        let l = Ledger::default();
+        let n = l.load_refreshed(vec![
+            refreshed("gpt-4o", 99.0, 99.0, Limits::default()),
+            refreshed("zz-model", 1.0, 2.0, Limits::default()),
+        ]);
+        assert_eq!(n, 2);
+        // Equal length: the hand row wins.
+        assert_eq!(l.pricing("gpt-4o").unwrap().input_per_million, 2.50);
+        // A gap is filled.
+        assert_eq!(l.pricing("zz-model").unwrap().input_per_million, 1.0);
+
+        // Against explicit tables: refreshed beats generated on a tie, and a
+        // longer refreshed prefix beats a shorter hand prefix.
+        let hand = [p("openai", "gpt-4o", Pricing::flat(2.5, 10.0))];
+        let generated = [p("x", "gen-model", Pricing::flat(1.0, 1.0))];
+        let l = Ledger::default();
+        l.load_refreshed(vec![
+            refreshed("gen-model", 2.0, 2.0, Limits::default()),
+            refreshed("gpt-4o-audio", 40.0, 80.0, Limits::default()),
+        ]);
+        let price = |m: &str| l.resolve_in(m, &hand, &generated).pricing.unwrap();
+        assert_eq!(price("gen-model").input_per_million, 2.0);
+        assert_eq!(price("gpt-4o-audio-x").input_per_million, 40.0);
+        assert_eq!(price("gpt-4o").input_per_million, 2.5);
+    }
+
+    #[test]
+    fn user_limits_override_table() {
+        let l = Ledger::default();
+        l.load_refreshed(vec![refreshed(
+            "zz-model",
+            1.0,
+            1.0,
+            Limits {
+                max_output: Some(10),
+                context_window: Some(20),
+            },
+        )]);
+        assert_eq!(l.limits("zz-model-1").unwrap().max_output, Some(10));
+        // A user row of the same length wins the tie.
+        l.set_limits(
+            "zz-model",
+            Limits {
+                max_output: Some(5),
+                context_window: None,
+            },
+        );
+        let got = l.limits("zz-model-1").unwrap();
+        assert_eq!((got.max_output, got.context_window), (Some(5), None));
+        // A shorter user row loses to a longer table row.
+        l.set_limits(
+            "zz",
+            Limits {
+                max_output: Some(1),
+                context_window: Some(1),
+            },
+        );
+        assert_eq!(l.limits("zz-other").unwrap().max_output, Some(1));
+        assert_eq!(l.limits("zz-model-1").unwrap().max_output, Some(5));
+        // Clearing a user row falls back to the table.
+        l.set_limits("zz-model", Limits::default());
+        assert_eq!(l.limits("zz-model-1").unwrap().max_output, Some(10));
+    }
+
+    #[test]
+    fn memo_is_cleared_on_override() {
+        let l = Ledger::default();
+        assert_eq!(l.pricing("gpt-4o").unwrap().input_per_million, 2.50);
+        assert!(l.limits("zz-model").is_none());
+        assert_eq!(l.memo.lock().len(), 2);
+
+        l.set_pricing("gpt-4o", Pricing::flat(1.0, 1.0));
+        assert!(l.memo.lock().is_empty());
+        assert_eq!(l.pricing("gpt-4o").unwrap().input_per_million, 1.0);
+
+        l.set_limits(
+            "zz-model",
+            Limits {
+                max_output: Some(7),
+                context_window: None,
+            },
+        );
+        assert!(l.memo.lock().is_empty());
+        assert_eq!(l.limits("zz-model").unwrap().max_output, Some(7));
+
+        assert_eq!(l.pricing("zz-model"), None);
+        l.load_refreshed(vec![refreshed("zz-model", 3.0, 3.0, Limits::default())]);
+        assert!(l.memo.lock().is_empty());
+        assert_eq!(l.pricing("zz-model").unwrap().input_per_million, 3.0);
+    }
+
+    #[test]
+    fn memo_is_bounded() {
+        let l = Ledger::default();
+        for i in 0..(MEMO_CAP + 10) {
+            l.pricing(&format!("model-{i}"));
+        }
+        assert!(l.memo.lock().len() <= MEMO_CAP);
     }
 }

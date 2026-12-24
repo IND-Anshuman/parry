@@ -9,7 +9,9 @@
 //! batch) into parry's per-million schema and skips any model that lacks a
 //! finite input or output price (fail closed — never ship a half-priced model).
 //! Hand-curated rows in `src/cost.rs` win on an equal-length prefix, so the
-//! models parry prices most accurately are never overwritten by a sync.
+//! models parry prices most accurately are never overwritten by a sync. Rows
+//! also carry `max_output` and `context_window` (LiteLLM's `max_output_tokens`
+//! and `max_input_tokens`); `None` means the source did not say.
 //!
 //! It ships empty until the sync is pointed at a source.
 

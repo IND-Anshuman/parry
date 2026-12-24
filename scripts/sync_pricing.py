@@ -8,9 +8,12 @@ into parry's pricing schema and writes the Rust source at
 equal-length prefix, so a sync only ever *adds* breadth — it never overwrites a
 model parry prices more accurately.
 
-Fail closed: a model is skipped unless it has a finite, positive input *and*
-output price. A half-priced model would silently undercharge, so we refuse it
-(the rule LiteLLM-derived guards like floe-guard adopt).
+Fail closed: a model is skipped unless it has a finite, non-negative input *and*
+output price (an embedding needs only the input price). A half-priced model
+would silently undercharge, so we refuse it (the rule LiteLLM-derived guards
+like floe-guard adopt). The mapping itself lives in ``python/parry/_pricing.py``
+so the package can reuse it for runtime refreshes; the rows also carry each
+model's max-output and context-window limits.
 
     python scripts/sync_pricing.py                 # fetch the live LiteLLM table
     python scripts/sync_pricing.py --file x.json   # map a local snapshot
@@ -20,96 +23,42 @@ output price. A half-priced model would silently undercharge, so we refuse it
 from __future__ import annotations
 
 import argparse
+import importlib.util
 import json
-import math
 import re
 import sys
 import urllib.request
 from pathlib import Path
 from typing import Any
 
-LITELLM_URL = (
-    "https://raw.githubusercontent.com/BerriAI/litellm/main/"
-    "model_prices_and_context_window.json"
-)
-
-# parry prices text generation only; skip embeddings, images, audio, rerank, etc.
-TEXT_MODES = {"chat", "completion", "responses"}
-
-DEFAULT_OUT = Path(__file__).resolve().parent.parent / "src" / "pricing_generated.rs"
-
-_ABOVE_RE = re.compile(r"_above_(\d+)k_tokens$")
-_PER_MILLION = 1_000_000.0
+ROOT = Path(__file__).resolve().parent.parent
 
 
-def _num(value: Any) -> float | None:
-    """A finite, non-negative float, or None."""
-    if isinstance(value, bool) or not isinstance(value, (int, float)):
-        return None
-    f = float(value)
-    return f if math.isfinite(f) and f >= 0.0 else None
+def _load_mapping() -> Any:
+    """Load ``python/parry/_pricing.py`` by path. Importing ``parry`` would need
+    the built extension; the mapping is stdlib-only, so this tool does not."""
+    path = ROOT / "python" / "parry" / "_pricing.py"
+    spec = importlib.util.spec_from_file_location("parry_pricing_map", path)
+    if spec is None or spec.loader is None:
+        raise ImportError(f"cannot load the pricing mapping from {path}")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
 
 
-def _per_million(value: Any) -> float | None:
-    n = _num(value)
-    return None if n is None else n * _PER_MILLION
+_mapping = _load_mapping()
 
+# The mapping lives in the package so the runtime refresh shares it. These
+# names are re-exported under the names this script has always had.
+LITELLM_URL = _mapping.LITELLM_URL
+TEXT_MODES = _mapping.MODES
+canonical_name = _mapping.canonical_name
+map_entry = _mapping.map_entry
+build_rows = _mapping.build_rows
+_num = _mapping._num
+_per_million = _mapping._per_million
 
-def canonical_name(key: str) -> str:
-    """Drop a single leading ``provider/`` segment so names match parry's
-    lookup (``gemini/gemini-3-pro`` -> ``gemini-3-pro``). Bedrock's
-    ``anthropic.*`` form is left for parry's own canonicalisation."""
-    return key.split("/", 1)[1] if "/" in key else key
-
-
-def map_entry(key: str, entry: dict[str, Any]) -> dict[str, Any] | None:
-    """One LiteLLM entry -> a parry pricing row, or None if unpriceable / off-scope."""
-    if not isinstance(entry, dict) or key == "sample_spec":
-        return None
-    mode = entry.get("mode")
-    if mode is not None and mode not in TEXT_MODES:
-        return None
-
-    inp = _per_million(entry.get("input_cost_per_token"))
-    out = _per_million(entry.get("output_cost_per_token"))
-    if inp is None or out is None:  # fail closed
-        return None
-
-    row: dict[str, Any] = {
-        "provider": str(entry.get("litellm_provider") or "unknown"),
-        "model": canonical_name(key),
-        "input": inp,
-        "output": out,
-        "long_threshold": None,
-        "long_input": inp,
-        "long_output": out,
-        "cached_input": _per_million(entry.get("cache_read_input_token_cost")),
-        "cache_write_5m": _per_million(entry.get("cache_creation_input_token_cost")),
-        "cache_write_1h": None,
-        "batch": None,
-        "fast": None,
-    }
-
-    # Long-context tier: smallest "_above_Nk_tokens" override present.
-    thresholds = sorted(
-        int(m.group(1)) for k in entry if (m := _ABOVE_RE.search(k)) and k.startswith("input_cost")
-    )
-    if thresholds:
-        n = thresholds[0]
-        li = _per_million(entry.get(f"input_cost_per_token_above_{n}k_tokens"))
-        lo = _per_million(entry.get(f"output_cost_per_token_above_{n}k_tokens"))
-        if li is not None and lo is not None:
-            row["long_threshold"] = n * 1000
-            row["long_input"] = li
-            row["long_output"] = lo
-
-    # Batch tier -> a multiplier off the base input rate.
-    batch_in = _num(entry.get("input_cost_per_token_batches"))
-    base_in = _num(entry.get("input_cost_per_token"))
-    if batch_in is not None and base_in:
-        row["batch"] = round(batch_in / base_in, 6)
-
-    return row
+DEFAULT_OUT = ROOT / "src" / "pricing_generated.rs"
 
 
 def _rust_f64(x: float) -> str:
@@ -128,23 +77,16 @@ def _rust_opt_u64(x: int | None) -> str:
 
 def render_row(row: dict[str, Any]) -> str:
     return (
-        f'    crate::cost::ModelPricing {{ provider: {json.dumps(row["provider"])}, '
-        f'model: {json.dumps(row["model"])}, pricing: crate::cost::Pricing::full('
-        f'{_rust_f64(row["input"])}, {_rust_f64(row["output"])}, '
-        f'{_rust_opt_u64(row["long_threshold"])}, {_rust_f64(row["long_input"])}, '
-        f'{_rust_f64(row["long_output"])}, {_rust_opt_f64(row["cached_input"])}, '
-        f'{_rust_opt_f64(row["cache_write_5m"])}, {_rust_opt_f64(row["cache_write_1h"])}, '
-        f'{_rust_opt_f64(row["batch"])}, {_rust_opt_f64(row["fast"])}) }},'
+        f"    crate::cost::ModelPricing {{ provider: {json.dumps(row['provider'])}, "
+        f"model: {json.dumps(row['model'])}, pricing: crate::cost::Pricing::full("
+        f"{_rust_f64(row['input'])}, {_rust_f64(row['output'])}, "
+        f"{_rust_opt_u64(row['long_threshold'])}, {_rust_f64(row['long_input'])}, "
+        f"{_rust_f64(row['long_output'])}, {_rust_opt_f64(row['cached_input'])}, "
+        f"{_rust_opt_f64(row['cache_write_5m'])}, {_rust_opt_f64(row['cache_write_1h'])}, "
+        f"{_rust_opt_f64(row['batch'])}, {_rust_opt_f64(row['fast'])}), "
+        f"max_output: {_rust_opt_u64(row.get('max_output'))}, "
+        f"context_window: {_rust_opt_u64(row.get('context_window'))} }},"
     )
-
-
-def build_rows(data: dict[str, Any]) -> list[dict[str, Any]]:
-    rows: dict[str, dict[str, Any]] = {}
-    for key, entry in data.items():
-        row = map_entry(key, entry)
-        if row is not None:
-            rows[row["model"]] = row  # dedup by canonical model name
-    return sorted(rows.values(), key=lambda r: (r["provider"], r["model"]))
 
 
 def render_block(rows: list[dict[str, Any]], source: str) -> str:
@@ -181,11 +123,16 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--check", action="store_true", help="exit 1 if --out is stale (CI)")
     args = ap.parse_args(argv)
 
-    data = load(args.url, args.file)
-    rows = build_rows(data)
     out = Path(args.out)
-    block = render_block(rows, args.file or args.url)
-    updated = splice(out.read_text(encoding="utf-8"), block)
+    try:
+        data = load(args.url, args.file)
+        rows = build_rows(data)
+        block = render_block(rows, args.file or args.url)
+        updated = splice(out.read_text(encoding="utf-8"), block)
+    except Exception as exc:
+        # Exit 2, so --check's exit 1 only ever means "stale" (the workflow relies on it).
+        print(f"parry: could not build the pricing table ({exc!r})", file=sys.stderr)
+        return 2
 
     if args.check:
         if out.read_text(encoding="utf-8") != updated:

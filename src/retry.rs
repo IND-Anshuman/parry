@@ -120,8 +120,34 @@ impl Policy {
     }
 }
 
+/// HTTP status of an SDK error: `status_code`, or google-genai's integer `code`.
 fn status_of(err: &Bound<'_, PyAny>) -> Option<u16> {
-    err.getattr("status_code").ok()?.extract::<u16>().ok()
+    let read = |name: &str| err.getattr(name).ok()?.extract::<u16>().ok();
+    read("status_code").or_else(|| read("code").filter(|c| (400..600).contains(c)))
+}
+
+/// Ask `parry._errors_classify`, which knows the providers' error bodies. Any
+/// failure there means "no answer" rather than a second exception.
+fn ask<'py, T>(err: &Bound<'py, PyAny>, helper: &str) -> Option<T>
+where
+    T: for<'a> FromPyObject<'a, 'py>,
+{
+    err.py()
+        .import("parry._errors_classify")
+        .ok()?
+        .getattr(helper)
+        .ok()?
+        .call1((err,))
+        .ok()?
+        .extract::<T>()
+        .ok()
+}
+
+/// Whether to retry this error at all. Out-of-credit and spend-cap errors look
+/// like rate limits, but no wait fixes them.
+fn classify_err(err: &Bound<'_, PyAny>) -> PyResult<bool> {
+    let name = err.get_type().name()?.to_string();
+    Ok(is_retryable(&name, status_of(err)) && !ask(err, "_is_quota_exhausted").unwrap_or(false))
 }
 
 /// Read `retry-after-ms` / `retry-after` (seconds) from `exc.response.headers`.
@@ -137,6 +163,12 @@ fn retry_after_of(err: &Bound<'_, PyAny>) -> Option<f64> {
     get("retry-after-ms")
         .map(|ms| ms / 1000.0)
         .or_else(|| get("retry-after"))
+}
+
+/// Seconds the server asked for: its headers, else a delay in the error body
+/// (Gemini's `RetryInfo`).
+fn wait_hint(err: &Bound<'_, PyAny>) -> Option<f64> {
+    retry_after_of(err).or_else(|| ask::<Option<f64>>(err, "retry_delay_hint").flatten())
 }
 
 /// Exponential backoff with jitter.
@@ -197,8 +229,7 @@ impl PyRetry {
 
     /// Classify a Python exception: `(retryable, retry_after_seconds)`.
     fn classify(&self, exc: &Bound<'_, PyAny>) -> PyResult<(bool, Option<f64>)> {
-        let name = exc.get_type().name()?.to_string();
-        Ok((is_retryable(&name, status_of(exc)), retry_after_of(exc)))
+        Ok((classify_err(exc)?, wait_hint(exc)))
     }
 
     /// Count one retry in `retries` (used by callers that run their own loop).
@@ -222,11 +253,10 @@ impl PyRetry {
                 Ok(v) => return Ok(v),
                 Err(err) => {
                     let value = err.value(py);
-                    let name = value.get_type().name()?.to_string();
-                    if !self.inner.should_retry(attempt, &name, status_of(value)) {
+                    if attempt >= self.inner.max_attempts || !classify_err(value.as_any())? {
                         return Err(err);
                     }
-                    let wait = self.inner.delay(attempt, retry_after_of(value));
+                    let wait = self.inner.delay(attempt, wait_hint(value.as_any()));
                     self.retries.fetch_add(1, Ordering::Relaxed);
                     py.detach(|| std::thread::sleep(Duration::from_secs_f64(wait)));
                     py.check_signals()?;

@@ -53,6 +53,18 @@ class RateLimit:
         burst: int | None = None,
     ) -> None: ...
     def remove_limit(self, key: str) -> bool: ...
+    def calibrate(
+        self,
+        provider: str,
+        model: str,
+        *,
+        requests_per_minute: int | None = None,
+        requests_remaining: int | None = None,
+        tokens_per_minute: int | None = None,
+        tokens_remaining: int | None = None,
+        pause: float | None = None,
+    ) -> bool: ...
+    def paused_for(self, provider: str, model: str) -> float: ...
     def try_acquire(self, provider: str, model: str, tokens: int = 0) -> float: ...
     def acquire(
         self, provider: str, model: str, tokens: int = 0, timeout: float | None = None
@@ -79,6 +91,30 @@ class Cost:
     def set_pricing(
         self, model: str, input_per_million: float, output_per_million: float
     ) -> None: ...
+    def set_pricing_full(
+        self,
+        model: str,
+        input_per_million: float,
+        output_per_million: float,
+        *,
+        long_context_threshold: int | None = None,
+        long_input_per_million: float | None = None,
+        long_output_per_million: float | None = None,
+        cached_input_per_million: float | None = None,
+        cache_write_5m_per_million: float | None = None,
+        cache_write_1h_per_million: float | None = None,
+        batch_multiplier: float | None = None,
+        fast_multiplier: float | None = None,
+        provider: str | None = None,
+    ) -> None: ...
+    def set_limits(
+        self,
+        model: str,
+        max_output_tokens: int | None = None,
+        context_window: int | None = None,
+    ) -> None: ...
+    def limits(self, model: str) -> tuple[int | None, int | None] | None: ...
+    def load_refreshed(self, rows: list[dict[str, Any]]) -> int: ...
     def record(
         self,
         provider: str,
