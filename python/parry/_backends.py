@@ -30,6 +30,7 @@ from __future__ import annotations
 
 import contextlib
 import itertools
+import json
 import logging
 import sqlite3
 import threading
@@ -39,8 +40,47 @@ from collections.abc import Iterator, Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
-from ._budget import Admission, BudgetBook, BudgetState, Rejection, _unique, evaluate
+from ._budget import (
+    BUILTIN_FEATURES,
+    HEARTBEAT_INTERVAL,
+    PROTOCOL_VERSION,
+    WORKER_TTL,
+    Admission,
+    BudgetBook,
+    BudgetState,
+    Rejection,
+    ScopeMeta,
+    StrictTerms,
+    _Heartbeat,
+    _unique,
+    check_meta_args,
+    evaluate,
+    with_strict,
+)
 from ._errors import StateUnavailable
+from ._lua import (
+    _LUA_ACQUIRE,
+    _LUA_ADMIT,
+    _LUA_CHECK,
+    _LUA_CONFIGURE,
+    _LUA_META,
+    _LUA_PROTOCOL,
+    _LUA_RESET,
+    _LUA_RESIZE,
+    _LUA_SETTLE,
+    _LUA_STATUS,
+)
+from ._version import __version__
+
+__all__ = [
+    "HEARTBEAT_INTERVAL",
+    "PROTOCOL_VERSION",
+    "WORKER_TTL",
+    "RedisCache",
+    "RedisState",
+    "SQLiteState",
+    "open_state",
+]
 
 log = logging.getLogger("parry")
 
@@ -117,7 +157,36 @@ CREATE TABLE IF NOT EXISTS parry_buckets (
     key TEXT PRIMARY KEY,
     tat REAL NOT NULL
 );
+CREATE TABLE IF NOT EXISTS parry_meta (
+    key   TEXT PRIMARY KEY,
+    value TEXT NOT NULL
+);
+INSERT OR IGNORE INTO parry_meta (key, value) VALUES ('protocol', '1');
+CREATE TABLE IF NOT EXISTS parry_workers (
+    id       TEXT PRIMARY KEY,
+    parry    TEXT NOT NULL,
+    protocol INTEGER NOT NULL,
+    seen     REAL NOT NULL
+);
+CREATE TABLE IF NOT EXISTS parry_scope_meta (
+    scope   TEXT PRIMARY KEY,
+    mode    TEXT,
+    parent  TEXT,
+    ttl     REAL,
+    touched REAL
+);
 """
+
+
+#: Busy timeout for heartbeat statements; a busy file just skips the beat.
+_HEARTBEAT_TIMEOUT = 0.25
+
+
+def _protocol_error(stored: object) -> StateUnavailable:
+    return StateUnavailable(
+        f"parry: this state store speaks protocol {stored}; parry {__version__} speaks "
+        f"protocol {PROTOCOL_VERSION}. Upgrade parry on this worker."
+    )
 
 
 class SQLiteState(BudgetState):
@@ -129,6 +198,7 @@ class SQLiteState(BudgetState):
     """
 
     shared = True
+    features = BUILTIN_FEATURES
 
     def __init__(
         self, path: str | Path, *, hold_ttl: float = DEFAULT_HOLD_TTL, timeout: float = 10.0
@@ -154,6 +224,10 @@ class SQLiteState(BudgetState):
                 conn.execute("PRAGMA journal_mode=WAL")
                 conn.execute("PRAGMA synchronous=NORMAL")
                 conn.executescript(_SCHEMA)
+                row = conn.execute("SELECT value FROM parry_meta WHERE key = 'protocol'").fetchone()
+                if row is None or row[0] != str(PROTOCOL_VERSION):
+                    conn.close()
+                    raise _protocol_error(row[0] if row else None)
                 break
             except sqlite3.OperationalError as exc:
                 busy = "locked" in str(exc) or "busy" in str(exc)
@@ -170,6 +244,65 @@ class SQLiteState(BudgetState):
                     f"parry: state store {self.path} unavailable ({exc})"
                 ) from exc
         self._conn: sqlite3.Connection | None = conn
+        self._hb_conn: sqlite3.Connection | None = None
+        self._hb_lock = threading.Lock()
+        self._hb_rows: dict[str, dict[str, Any]] = {}
+        self._heartbeat = _Heartbeat(self._hb_write, self._hb_read, self._hb_prune)
+
+    # --- worker heartbeat ------------------------------------------------------
+
+    def _hb_connection(self) -> sqlite3.Connection:
+        """A dedicated connection with a short busy timeout, so a contended
+        file makes the heartbeat skip a beat instead of stalling a call."""
+        if self._hb_conn is None:
+            if self._conn is None:
+                raise StateUnavailable(f"parry: state store {self.path} is closed")
+            self._hb_conn = sqlite3.connect(
+                self.path, timeout=_HEARTBEAT_TIMEOUT, isolation_level=None, check_same_thread=False
+            )
+        return self._hb_conn
+
+    def _hb_write(self, worker_id: str, entry: dict[str, Any]) -> None:
+        # One short transaction: record this worker, drop stale ones, and keep
+        # the surviving rows for _hb_read.
+        with self._hb_lock:
+            c = self._hb_connection()
+            c.execute("BEGIN IMMEDIATE")
+            try:
+                c.execute(
+                    "INSERT INTO parry_workers (id, parry, protocol, seen) VALUES (?, ?, ?, ?)"
+                    " ON CONFLICT (id) DO UPDATE SET parry = excluded.parry,"
+                    " protocol = excluded.protocol, seen = excluded.seen",
+                    (worker_id, entry["parry"], entry["protocol"], entry["seen"]),
+                )
+                c.execute("DELETE FROM parry_workers WHERE seen < ?", (entry["seen"] - WORKER_TTL,))
+                rows = c.execute("SELECT id, parry, protocol, seen FROM parry_workers").fetchall()
+                c.execute("COMMIT")
+            except BaseException:
+                c.execute("ROLLBACK")
+                raise
+        self._hb_rows = {i: {"parry": v, "protocol": p, "seen": float(t)} for i, v, p, t in rows}
+
+    def _hb_read(self) -> dict[str, dict[str, Any]]:
+        return self._hb_rows
+
+    def _hb_prune(self, ids: list[str]) -> None:
+        """Stale rows were already deleted by :meth:`_hb_write`."""
+
+    def workers(self) -> dict[str, dict[str, Any]]:
+        try:
+            with self._hb_lock:
+                rows = (
+                    self._hb_connection()
+                    .execute("SELECT id, parry, protocol, seen FROM parry_workers")
+                    .fetchall()
+                )
+        except sqlite3.Error as exc:
+            raise StateUnavailable(f"parry: state store {self.path} failed ({exc})") from exc
+        cutoff = time.time() - WORKER_TTL
+        return {
+            i: {"parry": v, "protocol": p, "seen": float(t)} for i, v, p, t in rows if t >= cutoff
+        }
 
     @contextlib.contextmanager
     def _tx(self) -> Iterator[sqlite3.Connection]:
@@ -193,29 +326,64 @@ class SQLiteState(BudgetState):
     def _load(
         self, c: sqlite3.Connection, scope: str, now: float
     ) -> tuple[float | None, float, float] | None:
+        full = self._load_full(c, scope, now)
+        return None if full is None else full[:3]
+
+    def _load_full(
+        self, c: sqlite3.Connection, scope: str, now: float
+    ) -> tuple[float | None, float, float, float] | None:
+        """:meth:`_load` plus the window start, after any roll."""
         row = c.execute(
-            "SELECT lim, period, start, spent FROM parry_budgets WHERE scope = ?", (scope,)
+            "SELECT b.lim, b.period, b.start, b.spent, m.ttl, m.touched, m.mode FROM parry_budgets b"
+            " LEFT JOIN parry_scope_meta m ON m.scope = b.scope WHERE b.scope = ?",
+            (scope,),
         ).fetchone()
         if row is None:
             return None
-        lim, period, start, spent = row
+        lim, period, start, spent, ttl, touched, mode = row
+        if ttl is not None and now - (now if touched is None else touched) >= ttl:
+            # An ephemeral scope (a run) idle past its TTL: delete it lazily.
+            c.execute("DELETE FROM parry_budgets WHERE scope = ?", (scope,))
+            c.execute("DELETE FROM parry_holds WHERE scope = ?", (scope,))
+            c.execute("DELETE FROM parry_scope_meta WHERE scope = ?", (scope,))
+            return None
         if period and now >= start + period:
             spent = 0.0
+            start = _aligned(now, period)
             c.execute(
                 "UPDATE parry_budgets SET start = ?, spent = 0 WHERE scope = ?",
-                (_aligned(now, period), scope),
+                (start, scope),
             )
+            # Expired holds were taken in a window that has now closed.
+            c.execute("DELETE FROM parry_holds WHERE scope = ? AND expires <= ?", (scope, now))
+        # A strict scope counts a hold past its lease: the worker that took it
+        # may have died after the provider billed the call. It goes when it is
+        # settled, or when the window rolls.
         (held,) = c.execute(
-            "SELECT COALESCE(SUM(amount), 0) FROM parry_holds WHERE scope = ? AND expires > ?",
-            (scope, now),
+            "SELECT COALESCE(SUM(amount), 0) FROM parry_holds WHERE scope = ?"
+            " AND (expires > ? OR ? = 'strict')",
+            (scope, now, mode),
         ).fetchone()
-        return lim, float(spent), float(held)
+        return lim, float(spent), float(held), float(start)
 
-    def configure(self, scope: str, limit: float | None, period: float | None) -> None:
+    def configure(
+        self,
+        scope: str,
+        limit: float | None,
+        period: float | None,
+        *,
+        mode: str | None = None,
+        parent: str | None = None,
+        ttl: float | None = None,
+    ) -> None:
         if limit is not None and limit < 0:
             raise ValueError("budget limit must be >= 0")
+        check_meta_args(mode, ttl)
         now = time.time()
         with self._tx() as c:
+            if self._load(c, scope, now) is None:
+                # New (or expired) scope: drop metadata a 1.1 worker's remove() left behind.
+                c.execute("DELETE FROM parry_scope_meta WHERE scope = ?", (scope,))
             c.execute(
                 "INSERT INTO parry_budgets (scope, lim, period, start, spent)"
                 " VALUES (?, ?, ?, ?, 0)"
@@ -225,11 +393,48 @@ class SQLiteState(BudgetState):
                 " period = excluded.period",
                 (scope, limit, period, _aligned(now, period)),
             )
+            row = c.execute(
+                "SELECT mode, parent, ttl FROM parry_scope_meta WHERE scope = ?", (scope,)
+            ).fetchone()
+            if row is None and mode is None and parent is None and ttl is None:
+                return  # a plain scope keeps the v1 layout: no metadata row
+            old_mode, old_parent, old_ttl = row or (None, None, None)
+            new_parent = old_parent if parent is None else (parent or None)
+            c.execute(
+                "INSERT INTO parry_scope_meta (scope, mode, parent, ttl, touched)"
+                " VALUES (?, ?, ?, ?, ?)"
+                " ON CONFLICT (scope) DO UPDATE SET mode = excluded.mode,"
+                " parent = excluded.parent, ttl = excluded.ttl, touched = excluded.touched",
+                (
+                    scope,
+                    mode or old_mode or "reserve",
+                    new_parent,
+                    old_ttl if ttl is None else float(ttl),
+                    now,
+                ),
+            )
+
+    def meta(self, scope: str) -> ScopeMeta | None:
+        with self._tx() as c:
+            if self._load(c, scope, time.time()) is None:
+                return None
+            row = c.execute(
+                "SELECT mode, parent, ttl FROM parry_scope_meta WHERE scope = ?", (scope,)
+            ).fetchone()
+        if row is None:
+            return ScopeMeta()
+        return ScopeMeta(row[0] or "reserve", row[1] or None, row[2])
+
+    def scope_names(self) -> tuple[str, ...]:
+        with self._tx() as c:
+            return tuple(r[0] for r in c.execute("SELECT scope FROM parry_budgets"))
 
     def remove(self, scope: str) -> bool:
         with self._tx() as c:
+            self._load(c, scope, time.time())  # an expired TTL scope is already gone
             gone = c.execute("DELETE FROM parry_budgets WHERE scope = ?", (scope,)).rowcount
             c.execute("DELETE FROM parry_holds WHERE scope = ?", (scope,))
+            c.execute("DELETE FROM parry_scope_meta WHERE scope = ?", (scope,))
         return gone > 0
 
     def status(self, scope: str) -> tuple[float | None, float, float] | None:
@@ -245,17 +450,53 @@ class SQLiteState(BudgetState):
         charge: float = 0.0,
         unpriced: bool = False,
         exhausted_check: bool = True,
+        strict: StrictTerms | None = None,
+    ) -> Admission:
+        adm = self._admit(
+            scopes,
+            need,
+            hold=hold,
+            charge=charge,
+            unpriced=unpriced,
+            exhausted_check=exhausted_check,
+            strict=strict,
+        )
+        self._heartbeat.maybe_beat(time.time())
+        return adm
+
+    def _admit(
+        self,
+        scopes: Sequence[str],
+        need: float,
+        *,
+        hold: float,
+        charge: float,
+        unpriced: bool,
+        exhausted_check: bool,
+        strict: StrictTerms | None,
     ) -> Admission:
         now = time.time()
         with self._tx() as c:
             if next(self._admits) % 256 == 0:
-                c.execute("DELETE FROM parry_holds WHERE expires <= ?", (now,))
-            loaded = [(s, self._load(c, s, now)) for s in _unique(scopes)]
+                c.execute(
+                    "DELETE FROM parry_holds WHERE expires <= ? AND scope NOT IN"
+                    " (SELECT scope FROM parry_scope_meta WHERE mode = 'strict')",
+                    (now,),
+                )
+            loaded = [(s, self._load_full(c, s, now)) for s in _unique(scopes)]
             found = tuple(s for s, st in loaded if st is not None)
+            strict_on = strict is not None and self._any_strict(c, found)
+            unbounded = False
+            if strict is not None and strict_on:
+                hold = strict.hold
+                if strict.need is None:
+                    unbounded = True
+                else:
+                    need = strict.need
             for name, st in loaded:
                 if st is None:
                     continue
-                lim, spent, held = st
+                lim, spent, held, _ = st
                 rej = evaluate(
                     name,
                     lim,
@@ -263,14 +504,17 @@ class SQLiteState(BudgetState):
                     need,
                     unpriced=unpriced,
                     exhausted_check=exhausted_check,
+                    unbounded=unbounded,
                 )
                 if rej is not None:
-                    return Admission(rej, None, found)
+                    return Admission(with_strict(rej, strict_on), None, found, strict_on)
             if charge:
                 c.executemany(
                     "UPDATE parry_budgets SET spent = spent + ? WHERE scope = ?",
                     [(charge, s) for s in found],
                 )
+            if found:
+                self._touch(c, found, now)
             hold_id = None
             if hold > 0 and found:
                 hold_id = uuid.uuid4().hex
@@ -278,7 +522,16 @@ class SQLiteState(BudgetState):
                     "INSERT INTO parry_holds (id, scope, amount, expires) VALUES (?, ?, ?, ?)",
                     [(hold_id, s, hold, now + self.hold_ttl) for s in found],
                 )
-            return Admission(None, hold_id, found)
+            windows = tuple(st[3] for _, st in loaded if st is not None)
+            return Admission(None, hold_id, found, strict_on, windows)
+
+    @staticmethod
+    def _any_strict(c: sqlite3.Connection, scopes: Sequence[str]) -> bool:
+        for s in scopes:
+            row = c.execute("SELECT mode FROM parry_scope_meta WHERE scope = ?", (s,)).fetchone()
+            if row is not None and row[0] == "strict":
+                return True
+        return False
 
     def check(self, scopes: Sequence[str], need: float, own_hold: str | None) -> Rejection | None:
         now = time.time()
@@ -290,7 +543,9 @@ class SQLiteState(BudgetState):
                 own = 0.0
                 if own_hold:
                     row = c.execute(
-                        "SELECT amount FROM parry_holds WHERE id = ? AND scope = ? AND expires > ?",
+                        "SELECT amount FROM parry_holds h WHERE id = ? AND scope = ?"
+                        " AND (expires > ? OR EXISTS (SELECT 1 FROM parry_scope_meta m"
+                        " WHERE m.scope = h.scope AND m.mode = 'strict'))",
                         (own_hold, name, now),
                     ).fetchone()
                     own = float(row[0]) if row else 0.0
@@ -302,34 +557,80 @@ class SQLiteState(BudgetState):
 
     def resize(self, hold_id: str, amount: float) -> None:
         with self._tx() as c:
-            # Renewing the lease too: a long stream keeps its hold alive.
+            # Renewing the lease too: a long stream keeps its hold alive, and
+            # counts as activity for its TTL scopes (a run must not expire
+            # under a stream that is still being billed to it).
+            now = time.time()
             c.execute(
                 "UPDATE parry_holds SET amount = ?, expires = ? WHERE id = ?",
-                (amount, time.time() + self.hold_ttl, hold_id),
+                (amount, now + self.hold_ttl, hold_id),
+            )
+            c.execute(
+                "UPDATE parry_scope_meta SET touched = ? WHERE ttl IS NOT NULL AND scope IN"
+                " (SELECT scope FROM parry_holds WHERE id = ?)",
+                (now, hold_id),
             )
 
-    def settle(self, charges: Mapping[str, float], release: str | None = None) -> None:
+    def settle(
+        self,
+        charges: Mapping[str, float],
+        release: str | None = None,
+        *,
+        windows: Mapping[str, float] | None = None,
+    ) -> None:
         now = time.time()
         with self._tx() as c:
+            touched: list[str] = []
             for name, amount in charges.items():
-                if amount and self._load(c, name, now) is not None:
+                st = self._load_full(c, name, now)
+                if st is None:
+                    continue
+                touched.append(name)
+                if amount:
+                    if windows is not None and st[3] > windows.get(name, st[3]):
+                        continue  # admitted in a window that has since closed
                     c.execute(
                         "UPDATE parry_budgets SET spent = spent + ? WHERE scope = ?",
                         (amount, name),
                     )
+            if touched:
+                self._touch(c, touched, now)
             if release is not None:
+                c.execute(
+                    "UPDATE parry_scope_meta SET touched = ? WHERE ttl IS NOT NULL AND scope IN"
+                    " (SELECT scope FROM parry_holds WHERE id = ?)",
+                    (now, release),
+                )
                 c.execute("DELETE FROM parry_holds WHERE id = ?", (release,))
+
+    @staticmethod
+    def _touch(c: sqlite3.Connection, scopes: Sequence[str], now: float) -> None:
+        """Renew the idle clock of TTL scopes (a no-op for scopes without one)."""
+        c.executemany(
+            "UPDATE parry_scope_meta SET touched = ? WHERE scope = ? AND ttl IS NOT NULL",
+            [(now, s) for s in scopes],
+        )
 
     def reset(self) -> None:
         now = time.time()
         with self._tx() as c:
-            rows = c.execute("SELECT scope, period FROM parry_budgets").fetchall()
+            rows = c.execute("SELECT scope FROM parry_budgets").fetchall()
+            # The window restarts now (not at the aligned boundary), so a call
+            # admitted before the reset sees a later start and is not billed.
             c.executemany(
                 "UPDATE parry_budgets SET spent = 0, start = ? WHERE scope = ?",
-                [(_aligned(now, period), scope) for scope, period in rows],
+                [(now, scope) for (scope,) in rows],
             )
+            c.execute("DELETE FROM parry_holds WHERE expires <= ?", (now,))
 
     def acquire(
+        self, key: str, rpm: int | None, tpm: int | None, burst: int | None, tokens: int
+    ) -> float:
+        wait = self._acquire(key, rpm, tpm, burst, tokens)
+        self._heartbeat.maybe_beat(time.time())
+        return wait
+
+    def _acquire(
         self, key: str, rpm: int | None, tpm: int | None, burst: int | None, tokens: int
     ) -> float:
         now = time.time()
@@ -358,6 +659,10 @@ class SQLiteState(BudgetState):
             return 0.0
 
     def close(self) -> None:
+        with self._hb_lock:
+            if self._hb_conn is not None:
+                self._hb_conn.close()
+                self._hb_conn = None
         with self._lock:
             if self._conn is not None:
                 self._conn.close()
@@ -365,219 +670,6 @@ class SQLiteState(BudgetState):
 
 
 # --- Redis --------------------------------------------------------------------
-
-# Shared Lua prelude. ``load`` rolls a budget's window, purges expired holds
-# and returns {limit|false, spent, held}, or nil when the scope doesn't exist.
-_LUA_PRELUDE = """
-local function now()
-  local t = redis.call('TIME')
-  return tonumber(t[1]) + tonumber(t[2]) / 1000000
-end
-local function load(bkey, hkey, xkey, t)
-  local v = redis.call('HMGET', bkey, 'lim', 'period', 'start', 'spent')
-  if not v[4] then return nil end
-  local lim = tonumber(v[1]) or false
-  local period = tonumber(v[2])
-  local start = tonumber(v[3]) or t
-  local spent = tonumber(v[4]) or 0
-  if period and period > 0 and t >= start + period then
-    spent = 0
-    redis.call('HSET', bkey, 'start', string.format('%.6f', math.floor(t / period) * period),
-               'spent', '0')
-  end
-  local expired = redis.call('ZRANGEBYSCORE', xkey, '-inf', t)
-  if #expired > 0 then
-    redis.call('HDEL', hkey, unpack(expired))
-    redis.call('ZREMRANGEBYSCORE', xkey, '-inf', t)
-  end
-  local held = 0
-  local vals = redis.call('HVALS', hkey)
-  for i = 1, #vals do held = held + tonumber(vals[i]) end
-  return {lim, spent, held}
-end
-local function f(x) return string.format('%.17g', x) end
-"""
-
-# KEYS: (budget, holds, hold-expiries) per scope. ARGV: n, need, hold, charge,
-# unpriced, exhausted_check, hold_id, ttl.
-# Returns {0, mask} or {1, mask, kind, index, committed, limit}.
-_LUA_ADMIT = (
-    _LUA_PRELUDE
-    + """
-local n = tonumber(ARGV[1])
-local need = tonumber(ARGV[2])
-local hold = tonumber(ARGV[3])
-local charge = tonumber(ARGV[4])
-local unpriced = ARGV[5] == '1'
-local exhausted = ARGV[6] == '1'
-local t = now()
-local states, mask = {}, ''
-for i = 1, n do
-  local st = load(KEYS[3*i-2], KEYS[3*i-1], KEYS[3*i], t)
-  states[i] = st or false
-  mask = mask .. (st and '1' or '0')
-end
-for i = 1, n do
-  local st = states[i]
-  if st and st[1] then
-    local committed = st[2] + st[3]
-    local kind = false
-    if exhausted and committed >= st[1] then kind = 'exhausted'
-    elseif unpriced then kind = 'unpriced'
-    elseif committed + need > st[1] then kind = 'estimate' end
-    if kind then return {1, mask, kind, i, f(committed), f(st[1])} end
-  end
-end
-for i = 1, n do
-  if states[i] then
-    if charge ~= 0 then redis.call('HINCRBYFLOAT', KEYS[3*i-2], 'spent', ARGV[4]) end
-    if hold > 0 then
-      redis.call('HSET', KEYS[3*i-1], ARGV[7], ARGV[3])
-      redis.call('ZADD', KEYS[3*i], t + tonumber(ARGV[8]), ARGV[7])
-    end
-  end
-end
-return {0, mask}
-"""
-)
-
-# KEYS: triples per scope. ARGV: n, need, own_hold_id ('' for none).
-# Returns {0} or {1, index, committed, limit}.
-_LUA_CHECK = (
-    _LUA_PRELUDE
-    + """
-local n = tonumber(ARGV[1])
-local need = tonumber(ARGV[2])
-local t = now()
-for i = 1, n do
-  local st = load(KEYS[3*i-2], KEYS[3*i-1], KEYS[3*i], t)
-  if st and st[1] then
-    local own = 0
-    if ARGV[3] ~= '' then own = tonumber(redis.call('HGET', KEYS[3*i-1], ARGV[3]) or '0') or 0 end
-    local committed = st[2] + st[3] - own
-    if committed + need > st[1] then return {1, i, f(committed), f(st[1])} end
-  end
-end
-return {0}
-"""
-)
-
-# KEYS: triples per scope. ARGV: n, hold_id ('' for none), then one charge per scope.
-_LUA_SETTLE = (
-    _LUA_PRELUDE
-    + """
-local n = tonumber(ARGV[1])
-local t = now()
-for i = 1, n do
-  local amount = ARGV[2 + i]
-  if tonumber(amount) ~= 0 and load(KEYS[3*i-2], KEYS[3*i-1], KEYS[3*i], t) then
-    redis.call('HINCRBYFLOAT', KEYS[3*i-2], 'spent', amount)
-  end
-  if ARGV[2] ~= '' then
-    redis.call('HDEL', KEYS[3*i-1], ARGV[2])
-    redis.call('ZREM', KEYS[3*i], ARGV[2])
-  end
-end
-return 0
-"""
-)
-
-# KEYS: (holds, hold-expiries) per scope. ARGV: hold_id, amount, ttl.
-_LUA_RESIZE = (
-    _LUA_PRELUDE
-    + """
-local t = now()
-for i = 1, #KEYS / 2 do
-  if redis.call('HEXISTS', KEYS[2*i-1], ARGV[1]) == 1 then
-    redis.call('HSET', KEYS[2*i-1], ARGV[1], ARGV[2])
-    redis.call('ZADD', KEYS[2*i], t + tonumber(ARGV[3]), ARGV[1])
-  end
-end
-return 0
-"""
-)
-
-# KEYS: budget, scope-set. ARGV: scope, limit ('' none), period ('' none).
-_LUA_CONFIGURE = (
-    _LUA_PRELUDE
-    + """
-local t = now()
-local p = tonumber(ARGV[3])
-local start = t
-if p and p > 0 then start = math.floor(t / p) * p end
-redis.call('SADD', KEYS[2], ARGV[1])
-if redis.call('EXISTS', KEYS[1]) == 0 then
-  redis.call('HSET', KEYS[1], 'lim', ARGV[2], 'period', ARGV[3],
-             'start', string.format('%.6f', start), 'spent', '0')
-  return 0
-end
-local old = redis.call('HGET', KEYS[1], 'period')
-redis.call('HSET', KEYS[1], 'lim', ARGV[2], 'period', ARGV[3])
-if old ~= ARGV[3] then redis.call('HSET', KEYS[1], 'start', string.format('%.6f', start)) end
-return 0
-"""
-)
-
-# KEYS: budget, holds, hold-expiries. Returns {} or {limit|'', spent, held}.
-_LUA_STATUS = (
-    _LUA_PRELUDE
-    + """
-local st = load(KEYS[1], KEYS[2], KEYS[3], now())
-if not st then return {} end
-return {st[1] and f(st[1]) or '', f(st[2]), f(st[3])}
-"""
-)
-
-# KEYS: budget. Zero spend and restart the window, keeping the limit.
-_LUA_RESET = (
-    _LUA_PRELUDE
-    + """
-if redis.call('EXISTS', KEYS[1]) == 0 then return 0 end
-local t = now()
-local p = tonumber(redis.call('HGET', KEYS[1], 'period'))
-local start = t
-if p and p > 0 then start = math.floor(t / p) * p end
-redis.call('HSET', KEYS[1], 'spent', '0', 'start', string.format('%.6f', start))
-return 0
-"""
-)
-
-# KEYS: token bucket, request bucket. ARGV: tpm, rpm, burst, tokens ('' = none).
-# Returns the wait in seconds as a string ('0' = admitted, slots taken).
-_LUA_ACQUIRE = (
-    _LUA_PRELUDE
-    + """
-local t = now()
-local wait, updates = 0, {}
-local function gcra(key, per_minute, burst, n)
-  local interval = 60.0 / per_minute
-  local tolerance = interval * burst
-  local tat = tonumber(redis.call('GET', key)) or t
-  if tat < t then tat = t end
-  local new = tat + n * interval
-  local w = new - t - tolerance
-  if w > 0 then
-    if w > wait then wait = w end
-  else
-    updates[#updates + 1] = {key, new}
-  end
-end
-local tpm, rpm, burst = tonumber(ARGV[1]), tonumber(ARGV[2]), tonumber(ARGV[3])
-if tpm then
-  local n = tonumber(ARGV[4]) or 0
-  if n < 1 then n = 1 end
-  if n > tpm then n = tpm end
-  gcra(KEYS[1], tpm, tpm, n)
-end
-if rpm then gcra(KEYS[2], rpm, burst or rpm, 1) end
-if wait > 0 then return f(wait) end
-for i = 1, #updates do
-  local ttl = math.ceil((updates[i][2] - t) * 1000) + 1000
-  redis.call('SET', updates[i][1], string.format('%.6f', updates[i][2]), 'PX', ttl)
-end
-return '0'
-"""
-)
 
 
 def _text(value: Any) -> str:
@@ -594,6 +686,7 @@ class RedisState(BudgetState):
     """
 
     shared = True
+    features = BUILTIN_FEATURES
 
     def __init__(
         self, client: Any, *, prefix: str = "{parry}:", hold_ttl: float = DEFAULT_HOLD_TTL
@@ -617,11 +710,15 @@ class RedisState(BudgetState):
                 ("settle", _LUA_SETTLE),
                 ("resize", _LUA_RESIZE),
                 ("configure", _LUA_CONFIGURE),
+                ("meta", _LUA_META),
                 ("status", _LUA_STATUS),
                 ("reset", _LUA_RESET),
                 ("acquire", _LUA_ACQUIRE),
+                ("protocol", _LUA_PROTOCOL),
             )
         }
+        self._protocol_ok = False
+        self._heartbeat = _Heartbeat(self._hb_write, self._hb_read, self._hb_prune)
 
     @classmethod
     def from_url(cls, url: str, **kwargs: Any) -> RedisState:
@@ -641,35 +738,103 @@ class RedisState(BudgetState):
 
     def _run(self, name: str, keys: list[str], args: list[Any]) -> Any:
         try:
+            if not self._protocol_ok:
+                self._check_protocol()
             return self._scripts[name](keys=keys, args=args)
         except self._errors as exc:
             raise StateUnavailable(f"parry: Redis state store failed ({exc})") from exc
 
+    def _check_protocol(self) -> None:
+        """Record this store's protocol if new, refuse it if it isn't ours.
+        Runs once, on the first script, so constructing a state stays offline."""
+        stored = _text(
+            self._scripts["protocol"](keys=[f"{self.prefix}protocol"], args=[PROTOCOL_VERSION])
+        )
+        if stored != str(PROTOCOL_VERSION):
+            raise _protocol_error(stored)
+        self._protocol_ok = True
+
+    # --- worker heartbeat ------------------------------------------------------
+
+    def _hb_write(self, worker_id: str, entry: dict[str, Any]) -> None:
+        key = f"{self.prefix}workers"
+        self._r.hset(key, worker_id, json.dumps(entry))
+        self._r.expire(key, int(WORKER_TTL * 4))  # an abandoned store cleans itself up
+
+    def _hb_read(self) -> dict[str, dict[str, Any]]:
+        out: dict[str, dict[str, Any]] = {}
+        for wid, raw in self._r.hgetall(f"{self.prefix}workers").items():
+            try:
+                out[_text(wid)] = json.loads(_text(raw))
+            except ValueError:
+                continue
+        return out
+
+    def _hb_prune(self, ids: list[str]) -> None:
+        self._r.hdel(f"{self.prefix}workers", *ids)
+
+    def workers(self) -> dict[str, dict[str, Any]]:
+        try:
+            entries = self._hb_read()
+        except self._errors as exc:
+            raise StateUnavailable(f"parry: Redis state store failed ({exc})") from exc
+        cutoff = time.time() - WORKER_TTL
+        return {i: e for i, e in entries.items() if float(e.get("seen", 0.0)) >= cutoff}
+
     # --- BudgetState -----------------------------------------------------------
 
-    def configure(self, scope: str, limit: float | None, period: float | None) -> None:
+    def configure(
+        self,
+        scope: str,
+        limit: float | None,
+        period: float | None,
+        *,
+        mode: str | None = None,
+        parent: str | None = None,
+        ttl: float | None = None,
+    ) -> None:
         if limit is not None and limit < 0:
             raise ValueError("budget limit must be >= 0")
+        check_meta_args(mode, ttl)
+        parent_op = "keep" if parent is None else ("clear" if parent == "" else "set")
         self._run(
             "configure",
-            [f"{self.prefix}b:{scope}", f"{self.prefix}scopes"],
+            [f"{self.prefix}b:{scope}", f"{self.prefix}scopes", f"{self.prefix}m:{scope}"],
             [
                 scope,
                 "" if limit is None else repr(float(limit)),
                 "" if period is None else repr(float(period)),
+                mode or "",
+                parent_op,
+                parent or "",
+                "" if ttl is None else repr(float(ttl)),
             ],
         )
+
+    def meta(self, scope: str) -> ScopeMeta | None:
+        out = self._run("meta", [f"{self.prefix}b:{scope}", f"{self.prefix}m:{scope}"], [])
+        if not out:
+            return None
+        mode, parent, ttl = (_text(v) for v in out)
+        return ScopeMeta(mode or "reserve", parent or None, float(ttl) if ttl else None)
+
+    def scope_names(self) -> tuple[str, ...]:
+        try:
+            return tuple(_text(v) for v in self._r.smembers(f"{self.prefix}scopes"))
+        except self._errors as exc:
+            raise StateUnavailable(f"parry: Redis state store failed ({exc})") from exc
 
     def remove(self, scope: str) -> bool:
         try:
             gone = self._r.delete(*self._triple(scope))
+            self._r.delete(f"{self.prefix}m:{scope}")
             self._r.srem(f"{self.prefix}scopes", scope)
         except self._errors as exc:
             raise StateUnavailable(f"parry: Redis state store failed ({exc})") from exc
         return bool(gone)
 
     def status(self, scope: str) -> tuple[float | None, float, float] | None:
-        out = self._run("status", self._triple(scope), [])
+        out = self._run("status", [*self._triple(scope), f"{self.prefix}m:{scope}"], [])
         if not out:
             return None
         lim, spent, held = (_text(v) for v in out)
@@ -684,43 +849,60 @@ class RedisState(BudgetState):
         charge: float = 0.0,
         unpriced: bool = False,
         exhausted_check: bool = True,
+        strict: StrictTerms | None = None,
     ) -> Admission:
         names = _unique(scopes)
         if not names:
             return Admission(None, None, ())
-        hold_id = uuid.uuid4().hex if hold > 0 else ""
+        # A hold id is needed when either the v1 hold or the strict hold is
+        # positive; the script says which one applied.
+        wants_hold = hold > 0 or (strict is not None and strict.hold > 0)
+        hold_id = uuid.uuid4().hex if wants_hold else ""
         keys = [k for s in names for k in self._triple(s)]
-        out = self._run(
-            "admit",
-            keys,
-            [
-                len(names),
-                repr(float(need)),
-                repr(float(hold)),
-                repr(float(charge)),
-                int(unpriced),
-                int(exhausted_check),
-                hold_id,
-                repr(float(self.hold_ttl)),
-            ],
-        )
+        keys += [f"{self.prefix}m:{s}" for s in names]
+        args: list[Any] = [
+            len(names),
+            repr(float(need)),
+            repr(float(hold)),
+            repr(float(charge)),
+            int(unpriced),
+            int(exhausted_check),
+            hold_id,
+            repr(float(self.hold_ttl)),
+            "1" if strict is not None else "0",
+            "" if strict is None or strict.need is None else repr(float(strict.need)),
+            repr(float(strict.hold)) if strict is not None else "0",
+        ]
+        out = self._run("admit", keys, args)
         mask = _text(out[1])
         found = tuple(s for s, m in zip(names, mask, strict=True) if m == "1")
         if int(out[0]) == 1:
             kind, index = _text(out[2]), int(out[3])
-            rej = Rejection(names[index - 1], kind, float(_text(out[4])), float(_text(out[5])))
-            return Admission(rej, None, found)
-        if not hold_id or not found:
-            return Admission(None, None, found)
-        with self._lock:
-            self._hold_scopes[hold_id] = found
-        return Admission(None, hold_id, found)
+            strict_on = len(out) > 6 and _text(out[6]) == "1"
+            rej = Rejection(
+                names[index - 1], kind, float(_text(out[4])), float(_text(out[5])), strict_on
+            )
+            adm = Admission(rej, None, found, strict_on)
+        else:
+            strict_on = len(out) > 2 and _text(out[2]) == "1"
+            starts = [_text(v) for v in out[3 : 3 + len(names)]]
+            windows = tuple(float(st) for st, m in zip(starts, mask, strict=False) if m == "1")
+            applied = strict.hold if strict is not None and strict_on else hold
+            if not hold_id or not found or applied <= 0:
+                adm = Admission(None, None, found, strict_on, windows)
+            else:
+                with self._lock:
+                    self._hold_scopes[hold_id] = found
+                adm = Admission(None, hold_id, found, strict_on, windows)
+        self._heartbeat.maybe_beat(time.time())
+        return adm
 
     def check(self, scopes: Sequence[str], need: float, own_hold: str | None) -> Rejection | None:
         names = _unique(scopes)
         if not names:
             return None
         keys = [k for s in names for k in self._triple(s)]
+        keys += [f"{self.prefix}m:{s}" for s in names]
         out = self._run("check", keys, [len(names), repr(float(need)), own_hold or ""])
         if int(out[0]) == 0:
             return None
@@ -732,19 +914,27 @@ class RedisState(BudgetState):
             names = self._hold_scopes.get(hold_id, ())
         if not names:
             return
-        keys = [k for s in names for k in self._triple(s)[1:]]
+        keys = [k for s in names for k in (*self._triple(s), f"{self.prefix}m:{s}")]
         self._run("resize", keys, [hold_id, repr(float(amount)), repr(float(self.hold_ttl))])
 
-    def settle(self, charges: Mapping[str, float], release: str | None = None) -> None:
+    def settle(
+        self,
+        charges: Mapping[str, float],
+        release: str | None = None,
+        *,
+        windows: Mapping[str, float] | None = None,
+    ) -> None:
         with self._lock:
             held = self._hold_scopes.pop(release, ()) if release else ()
         names = _unique([*charges, *held])
         if not names:
             return
         keys = [k for s in names for k in self._triple(s)]
+        keys += [f"{self.prefix}m:{s}" for s in names]
         amounts = [repr(float(charges.get(s, 0.0))) for s in names]
+        starts = [repr(float(windows[s])) if windows and s in windows else "" for s in names]
         # Scopes that were only charged (not held) still get the HDEL; it's a no-op.
-        self._run("settle", keys, [len(names), release or "", *amounts])
+        self._run("settle", keys, [len(names), release or "", *amounts, *starts])
 
     def reset(self) -> None:
         try:
@@ -752,7 +942,7 @@ class RedisState(BudgetState):
         except self._errors as exc:
             raise StateUnavailable(f"parry: Redis state store failed ({exc})") from exc
         for scope in scopes:
-            self._run("reset", [f"{self.prefix}b:{scope}"], [])
+            self._run("reset", self._triple(scope), [])
 
     def acquire(
         self, key: str, rpm: int | None, tpm: int | None, burst: int | None, tokens: int
@@ -763,6 +953,7 @@ class RedisState(BudgetState):
             [f"{p}r:{key}\x00tokens", f"{p}r:{key}\x00requests"],
             [tpm or "", rpm or "", burst or "", int(tokens)],
         )
+        self._heartbeat.maybe_beat(time.time())
         return float(_text(out))
 
     def close(self) -> None:
