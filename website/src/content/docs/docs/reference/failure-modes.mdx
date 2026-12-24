@@ -28,7 +28,8 @@ fails**, unless failing is the point, as with a budget or a rate limit in
 
 These calls go straight to the SDK:
 
-- embeddings, batches, files, images and audio
+- batches, files, images and audio
+- embeddings, unless the client is wrapped or uses `parry.http_client()`
 
 These are covered, with limits:
 

@@ -40,7 +40,13 @@ restores the exact original functions.
 - python/parry/
   - \_\_init\_\_.py public API: install, wrap, bypass, stats
   - _patch.py SDK hooks
-  - _core.py the Parry guard and the per-call pipeline
+  - _guard.py the Parry guard
+  - _call.py the per-call pipeline
+  - _holds.py budget holds
+  - _keys.py key rotation
+  - _stats.py stats and events
+  - _errors_classify.py 429 vs quota
+  - _core.py compat re-exports
   - _adapters.py per-endpoint knowledge: model, usage, stream assembly
   - _stream.py in-place stream metering
   - _storage.py optional SQLite

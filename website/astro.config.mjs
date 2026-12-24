@@ -70,6 +70,7 @@ export default defineConfig({
         {
           label: 'Guides',
           items: [
+            { label: 'Budgets for agents', slug: 'docs/guides/agents' },
             { label: 'Scoping a guard', slug: 'docs/guides/scoping' },
             { label: 'Persistence & CLI', slug: 'docs/guides/persistence' },
             { label: 'Stats & logging', slug: 'docs/guides/observability' },

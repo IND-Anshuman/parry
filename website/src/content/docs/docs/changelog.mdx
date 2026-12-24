@@ -5,6 +5,79 @@ description: Release history for parry.
 
 import { Badge } from '@astrojs/starlight/components';
 
+## 1.5.0 <Badge text="2026-12-22" variant="tip" />
+
+The last 1.x feature release. It warns about two cache defaults that change in 2.0:
+
+- Requests with `temperature` above 0 and no `seed`, or `n` above 1, will not be
+  cached. Pass `cache="always"` to keep caching them.
+- Budget scopes will not share cache entries. Pass `cache_partition=None` to keep
+  sharing.
+- Fixed: with `cache_partition="scope"`, agent runs for one tenant now share its cache.
+
+## 1.4.0 <Badge text="2026-12-22" />
+
+- Adapters for LangGraph, the OpenAI Agents SDK, Pydantic AI, CrewAI and the
+  Claude Agent SDK. See [Budgets for agents](/docs/guides/agents/).
+- `@guard.tool(cost=...)` for paid tools, and spend and caps per agent.
+- Strict budgets on a shared store keep the hold of a worker that died mid-call.
+- OpenTelemetry run spans and budget metrics, with a Grafana dashboard.
+- Fixed: usage recorded through the LangChain and LlamaIndex callbacks now counts
+  against the active tenant or run.
+
+## 1.3.0 <Badge text="2026-12-22" />
+
+A wrapped client is now guarded down to its HTTP requests. Read the Changed
+section of
+[CHANGELOG.md](https://github.com/IND-Anshuman/parry/blob/main/CHANGELOG.md)
+before upgrading.
+
+- `parry.http_client()` guards requests on the wire, without patching the SDK,
+  and `wrap(client)` now does the same for embeddings and other endpoints that
+  have no method hook.
+- `install(strict=True)` raises when an installed SDK can't be hooked.
+- Rate limits are read from the provider's response headers. The Anthropic
+  default is 1,000 requests per minute, up from 50.
+- Budget alerts, call and time limits on `guard.run()`, and reasoning-token
+  counters.
+- Billing errors are never retried, by any layer.
+
+## 1.2.0 <Badge text="2026-12-21" />
+
+- Strict budgets (`budget_mode="strict"`), nested budgets and `guard.run()`.
+- Exact token counts near a limit, and a loop breaker (`set_circuit`).
+- Pricing synced from LiteLLM, with a runtime override.
+
+## 1.1.0 <Badge text="2026-12-13" />
+
+Foundations for the budget work, plus fixes that change behaviour. Read the
+Fixed section of
+[CHANGELOG.md](https://github.com/IND-Anshuman/parry/blob/main/CHANGELOG.md)
+before upgrading.
+
+**Fixed**
+- **Security:** Anthropic key rotation now replaces the auth header the client
+  sends instead of adding a second one next to the client's own key. A client
+  that sends both `X-Api-Key` and `Authorization` gets only one of them
+  replaced, and the other still goes to the same provider host.
+- `set_keys(..., header=...)` is honoured again when the client sends
+  `Authorization`.
+- **Cohere:** `cohere.ClientV2` and `AsyncClientV2` are now guarded (a stream
+  is charged once it completes, not if it is broken off early), and the async
+  `chat_stream` no longer raises `TypeError`. With a budget set, these calls
+  now need a price: call `guard.set_pricing(...)` or pass
+  `on_unpriced="ignore"`, or they raise `parry.UnpricedModel`.
+- **Budget:** a call without `max_tokens` now holds 4096 output tokens
+  (`budget_default_output_tokens`) while in flight, instead of $0.
+- Quota and spend-limit 429s (such as `insufficient_quota`) are raised at once
+  instead of retried.
+
+**Added**
+- Store protocol v1: the shared-state layout is frozen and documented, with a
+  conformance suite and a version check.
+- Release attestations: every wheel and the sdist carry build-provenance and
+  PEP 740 attestations.
+
 ## 1.0.1 <Badge text="2026-12-11" variant="tip" />
 
 Fixes from the 1.0 review. See

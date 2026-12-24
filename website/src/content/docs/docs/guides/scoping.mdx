@@ -97,6 +97,8 @@ guard.is_intercepting # True if this guard receives SDK calls through the hooks
 ```
 
 <Aside type="caution" title="wrap() and with_options()">
-`client.with_options(timeout=5)` returns a **new** client object. If you used
-`wrap()`, wrap the new one too. `install()` covers it automatically.
+`client.with_options(timeout=5)` returns a **new** client object. For
+OpenAI, Anthropic, Groq and Together clients it stays guarded by the `wrap()` on
+the original. If you built the client with your own `http_client=`, wrap the
+new one too. `install()` covers it automatically.
 </Aside>

@@ -6,9 +6,9 @@ import { Code } from 'astro:components';
 import logo from '../assets/logo.svg?url';
 import { GITHUB, PYPI_NAME, VERSION, bench, url } from '../data/site';
 
-const title = 'parry: zero-config guard rails for LLM calls';
+const title = 'parry: LLM budgets that hold, per customer and per agent run';
 const description =
-  'Drop parry in front of any OpenAI or Anthropic client and get caching, per-model rate limiting, cost tracking, budgets and retries. One line, no rewrites.';
+  'Give every customer and every agent run an LLM budget that holds, inside your Python process. Works with the OpenAI and Anthropic SDKs and the main agent frameworks.';
 
 const heroCode = `import openai
 import parry
@@ -94,16 +94,16 @@ const svg = (name: keyof typeof icons) =>
 
 const features = [
   {
-    icon: 'cache',
-    title: 'Response caching',
-    text: 'Identical requests come back from a bounded LRU in about 10 µs. The key covers every field that changes the answer, plus the base URL.',
-    chip: 'cache_ttl=3600',
-    href: 'docs/features/caching/',
+    icon: 'shield',
+    title: 'Budgets that hold',
+    text: 'One per customer, per agent run and per agent. The cost is held before the request leaves your process, so parallel calls can not spend the same dollar.',
+    chip: 'guard.run(2.0)',
+    href: 'docs/features/budgets/',
   },
   {
     icon: 'gauge',
     title: 'Per-model rate limits',
-    text: 'One token bucket per provider and model, with defaults set to the published tier-1 limits. parry waits for a slot instead of collecting 429s.',
+    text: 'One token bucket per provider and model, read from the response headers of the provider. parry waits for a slot instead of collecting 429s.',
     chip: 'set_rate_limit("gpt-4o", 60)',
     href: 'docs/features/rate-limiting/',
   },
@@ -113,13 +113,6 @@ const features = [
     text: 'Exact token usage priced from a dated table and broken down by model. Add SQLite for daily and lifetime totals.',
     chip: 'stats.total_cost_usd',
     href: 'docs/features/cost-tracking/',
-  },
-  {
-    icon: 'shield',
-    title: 'Hard budgets',
-    text: 'A request that would push spend past the limit raises BudgetExceeded before it leaves your process. Cached answers stay free.',
-    chip: 'max_cost_usd=10',
-    href: 'docs/features/budgets/',
   },
   {
     icon: 'refresh',
@@ -134,6 +127,13 @@ const features = [
     text: 'Streams reach you untouched and are metered as they flow. A finished stream fills the cache for the next call.',
     chip: 'stream=True',
     href: 'docs/features/streaming/',
+  },
+  {
+    icon: 'cache',
+    title: 'Response caching',
+    text: 'Identical requests come back from a bounded LRU in about 10 µs. The key covers every field that changes the answer, plus the base URL.',
+    chip: 'cache_ttl=3600',
+    href: 'docs/features/caching/',
   },
 ];
 ---

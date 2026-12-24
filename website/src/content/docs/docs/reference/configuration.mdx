@@ -41,7 +41,7 @@ guard = Parry(
 | `coalesce` | `bool` | `True` | identical requests that miss at the same time wait for one provider call |
 | `state` | `str \| Path \| BudgetState \| None` | `None` | where budgets and rate limits live. `"sqlite:///path.db"` shares them between processes on one host, `"redis://host:6379/0"` across hosts |
 | `budget_period` | `str \| float \| None` | `None` | make `max_cost_usd` a rolling budget: `"minute"`, `"hour"`, `"day"` or seconds |
-| `cache_partition` | `"scope" \| None` | `None` | `"scope"` keeps each budget scope's (tenant's) cache entries apart |
+| `cache_partition` | `"scope" \| None` | `None` | `"scope"` keeps each budget scope's (tenant's) cache entries apart. The default in 2.0 |
 | `rate_limit` | `bool` | `True` | apply per-model token buckets |
 | `on_rate_limit` | `"wait" \| "raise"` | `"wait"` | sleep until a slot frees, or raise `RateLimited` immediately |
 | `max_wait` | `float` | `60.0` | in `"wait"` mode, raise `RateLimited` once waiting would exceed this many seconds |

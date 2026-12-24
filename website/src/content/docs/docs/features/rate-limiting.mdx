@@ -82,10 +82,12 @@ model.
 | Provider | Default | Source |
 |---|---|---|
 | OpenAI | 500 requests / minute per model | published usage tier 1 |
-| Anthropic | 50 requests / minute per model | published tier 1 |
+| Anthropic | 1,000 requests / minute per model | lowest limit of the Start tier |
 | anything else | unlimited | |
 
-If your account is on a higher tier, raise these:
+These are starting points. parry takes over the limit your provider reports in
+its response headers: on every response of a client passed to `parry.wrap()`, and
+on errors and streams with `install()` alone. A limit you set always wins:
 
 ```python
 guard.set_rate_limit("openai:*", requests_per_minute=10_000)
