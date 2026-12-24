@@ -54,6 +54,29 @@ an observability backend (see below). What you gain is no network hop, no data
 leaving your process, and enforcement (a budget that actually blocks a call)
 rather than after-the-fact logging.
 
+## Upgrading to 2.0
+
+parry 2.0 changes two cache defaults and nothing else that breaks code. 1.5
+raises a `DeprecationWarning`, once per guard, when your code depends on one:
+
+| 2.0 | To keep today's behaviour | To get the new one now |
+|---|---|---|
+| Budget scopes (tenants) don't share cache entries | `cache_partition=None` | `cache_partition="scope"` |
+| No caching for `temperature > 0` without a `seed`, or `n > 1` | `cache="always"` | `with parry.bypass():` or a guard with `cache=False` for those calls |
+
+Python shows these warnings only for code in `__main__`. To see them anywhere,
+run your tests with `python -W default::DeprecationWarning`, or `-W error::DeprecationWarning`
+to fail on them. If the new caching rule is fine for you, there is nothing to
+change, and you can filter the warning:
+
+```python
+warnings.filterwarnings("ignore", message="parry 2.0 will not cache")
+```
+
+Expect higher spend after the upgrade if you rely on repeats of sampled requests,
+or of the same request from different tenants, coming from the cache. The store
+protocol stays at v1, so 1.x and 2.0 workers can share a store.
+
 ## How parry compares
 
 | | parry | LiteLLM | Helicone | tenacity / cachier |

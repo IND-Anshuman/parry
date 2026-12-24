@@ -1,5 +1,9 @@
 # Integrations
 
+For agent frameworks (LangGraph, OpenAI Agents SDK, Pydantic AI, CrewAI, Claude
+Agent SDK), start with [Budgets for agents](agents.md). This page covers model
+SDKs, callbacks and telemetry.
+
 ## Which option should I use?
 
 | | `parry.install()` | `ParryCallback` / `ParryHandler` |
@@ -13,6 +17,15 @@
 
 You can use both with the same guard. When the SDK hook has already handled a
 call, the callback doesn't count it again.
+
+**Budget modes and callbacks.** A callback can't change the request or hold
+output while a call runs. It checks the prompt estimate against every scope in
+the chain before the call and charges the real usage afterwards, so parents and
+runs apply, but a strict scope is checked like a reserve one. parry can't set
+`max_tokens` through a callback, and the strict bound in
+[budget-correctness.md](budget-correctness.md) doesn't hold for calls that only
+pass through one. The loop breaker (`set_circuit`) is not applied either. Use
+`parry.install()` (or `guard.wrap(client)`) where you need those.
 
 ## LangChain
 
@@ -92,7 +105,15 @@ installed — no extra arguments, same guard:
 | Google | `google-genai` | `Models.generate_content` / `generate_content_stream` |
 | Ollama | `ollama` | `Client.chat` / `AsyncClient.chat` |
 | Mistral | `mistralai` | `Chat.complete` / `complete_async` / `stream` / `stream_async` |
-| Cohere | `cohere` | `BaseCohere.chat` / `chat_stream` |
+| Cohere | `cohere` | `BaseCohere.chat` / `chat_stream`, and the v2 clients (`ClientV2` / `AsyncClientV2`) `chat` / `chat_stream` |
+| AWS Bedrock | `boto3` | `converse` on a guarded client ([below](#aws-bedrock-converse)); `converse_stream` is not guarded in this release |
+
+Each row's sync client surfaces are exercised against the real, current SDK in
+the `sdk-matrix` CI job (Bedrock: `converse` only), as is Cohere's async v2
+client. Cohere v1 and the async surfaces of Groq, Together, Ollama, Mistral
+and Google are not yet.
+Groq and Together streams are metered and cached, like OpenAI's. Google,
+Ollama, Mistral and Cohere streams are metered but not cached.
 
 ```python
 import parry
@@ -106,10 +127,14 @@ client.chat.completions.create(model="llama-3.3-70b-versatile", messages=[...])
 Opt a provider out with its flag, e.g. `parry.install(google=False)`. Groq and
 Together are Stainless-generated clients whose chat surface mirrors OpenAI's, so
 one code path covers them and any future SDK of the same shape. Models these
-providers serve are often not in parry's pricing table; cost is then recorded as
-`$0` (and estimated for streams) until you add a price with
-`guard.set_pricing(...)` — rate limiting, caching, the budget and retry all work
-regardless.
+providers serve are often not in parry's pricing table, and Cohere has no
+entries at all. `on_unpriced` defaults to `"raise"`, so with a budget set
+(`max_cost_usd` or a scope budget) a call to an unpriced model raises
+`parry.UnpricedModel`. Add a price with `guard.set_pricing(...)`, or pass
+`on_unpriced="ignore"` to let such calls through at `$0`. With no budget set,
+nothing is rejected: cost is recorded as `$0` (and estimated for streams), a
+warning is logged once per model (when `cost_tracking` is on, the default), and rate limiting, caching and retry work
+as usual.
 
 ### AWS Bedrock (Converse)
 
@@ -126,47 +151,15 @@ client.converse(modelId="anthropic.claude-...", messages=[...])
 ```
 
 The non-streaming `converse` call is metered, rate-limited, budgeted and
-retried. Responses are plain dicts, so they are not cached, and
-`converse_stream` is left untouched in this release.
-
-### OpenAI Agents SDK
-
-The `openai-agents` SDK calls the `openai` SDK under the hood, so
-`parry.install()` already guards every agent and tool-model call — no extra
-code. Install the guard once at startup, before you run an agent:
-
-```python
-import parry
-from agents import Agent, Runner
-
-parry.install(max_cost_usd=5)
-result = Runner.run_sync(Agent(name="Assistant", model="gpt-4o"), "Hello")
-print(parry.stats().summary())
-```
-
-### Pydantic AI
-
-Pydantic AI already tracks cost itself, so parry's role there is rate limiting
-and the budget. When a Pydantic AI model runs on the OpenAI or Anthropic SDK,
-`install()` guards it automatically:
-
-```python
-import parry
-from pydantic_ai import Agent
-
-parry.install()                         # rate limit + budget around every call
-agent = Agent("openai:gpt-4o")
-agent.run_sync("What is a token bucket?")
-```
-
-For a model backed by a provider parry doesn't hook, wrap the call with the
-building blocks shown below.
+retried. Responses are plain dicts, so they are not cached. `converse_stream`
+is not guarded by parry in this release: its calls are not metered, budgeted
+or cached, and they go straight to boto3.
 
 ## OpenTelemetry
 
-parry can emit one span per guarded call using the OpenTelemetry GenAI semantic
-conventions. You configure OpenTelemetry (provider + exporter); parry only emits
-spans. Install the SDK with `pip install "llm-parry[otel]"`, then:
+parry can emit spans and metrics using the OpenTelemetry GenAI semantic
+conventions. You configure OpenTelemetry (providers and exporters); parry only
+emits. Install the SDK with `pip install "llm-parry[otel]"`, then:
 
 ```python
 import parry
@@ -182,6 +175,32 @@ Each accounted call (cache hits included) becomes a `CLIENT` span named
 `gen_ai.usage.cache_read.input_tokens` / `cache_creation.input_tokens` — plus
 `parry.*` extensions: `parry.cost.usd`, `parry.cost.estimated`,
 `parry.pricing.tier`, `parry.cache.hit` and `parry.cost.saved_usd` on a hit.
+
+Each `guard.run()` is an `invoke_agent` span around its calls, with
+`parry.run.id`, `parry.scope` (the tenant), `parry.budget.limit_usd` and
+`parry.budget.spent_usd`. With `max_calls` it also has
+`gen_ai.agent.iteration_budget` and `.consumed`, the names
+[proposed](https://github.com/open-telemetry/semantic-conventions-genai/issues/425)
+for the GenAI conventions, which may still change. The spend is read from the
+budget, so it is right even when the call spans are sampled away. Calls billed to
+an agent carry `gen_ai.agent.name`.
+
+| Metric | Type | Labels |
+|---|---|---|
+| `parry.cost.usd` | counter | provider, model, `parry.scope`, `gen_ai.agent.name` |
+| `parry.budget.limit` / `.spent` / `.held` | gauge | `parry.scope` (`max_cost_usd` for the guard-wide budget) |
+| `parry.calls.refused` | counter | `parry.reason`: `budget`, `rate_limit`, `loop`, `run_limit` |
+| `gen_ai.client.token.usage` | histogram | provider, model, `gen_ai.token.type` |
+| `gen_ai.client.operation.duration` | histogram | provider, model, `parry.cache.hit` |
+
+Run ids are never a metric label, and budget gauges cover at most 500 scopes. With
+a very large number of tenants, pass `metrics=False` or drop `parry.scope` in your
+collector. Each collection reads the budget store. When several workers share a
+store, every one reports the same gauges: take the `max`, not the `sum`.
+
+[`examples/grafana/parry-budgets.json`](../examples/grafana/parry-budgets.json) is
+a Grafana dashboard for these metrics in Prometheus: import it and pick your data
+source.
 
 `instrument()` returns a handle; call `handle.uninstrument()` to stop. Pass a
 specific `guard=` or `tracer=` if you don't want the process-wide ones. The

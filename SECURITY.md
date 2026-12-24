@@ -6,8 +6,8 @@ Security fixes go into the latest release. Please upgrade to it before reporting
 
 | Version | Supported |
 | ------- | --------- |
-| 1.0.x   | Yes       |
-| < 1.0   | No        |
+| 1.1.x   | Yes       |
+| < 1.1   | No        |
 
 ## Reporting a vulnerability
 
@@ -41,3 +41,15 @@ Out of scope:
 ## Release integrity
 
 Releases are built from this repository by GitHub Actions, only after the full CI suite passes on the released commit, and published to PyPI through Trusted Publishing. Every file on PyPI therefore carries an attestation linking it to the workflow run that built it; you can see it under each file on the project's PyPI page. The workflows pin every third-party action to a full commit SHA.
+
+## Verifying a release
+
+Each release is built by the `Release` workflow, which signs build provenance for every wheel and the sdist with GitHub's artifact attestations. To check that a file you downloaded came from this repository's workflow, install the [GitHub CLI](https://cli.github.com/) and run:
+
+```bash
+gh attestation verify <wheel-file> --repo IND-Anshuman/parry
+```
+
+Replace `<wheel-file>` with the path to the downloaded `.whl` or `.tar.gz` file. The command fails if the file was not built and signed by a workflow in `IND-Anshuman/parry`.
+
+PyPI also publishes a PEP 740 attestation for each file. You can see it in the provenance panel next to the file on the project's [files page](https://pypi.org/project/llm-parry/#files). The `gh attestation verify` command checks the GitHub build-provenance attestation, while the PyPI provenance panel shows the separate PEP 740 attestation that PyPI stores.

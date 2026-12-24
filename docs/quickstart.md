@@ -80,6 +80,7 @@ parry stats --db parry.db
 | no caching at all | `parry.install(cache=False)` |
 | parry only in one place | `with parry.Parry() as guard: ...` instead of `install()` |
 | parry on one client only | `client = parry.wrap(openai.OpenAI())` |
+| parry without patching the SDK | `openai.OpenAI(http_client=parry.http_client(guard))` |
 | undo everything | `parry.uninstall()` |
 
 Next: [configuration](configuration.md) · [integrations](integrations.md) · [architecture](architecture.md)

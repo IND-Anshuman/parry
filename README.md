@@ -1,8 +1,13 @@
 # parry
 
-**Zero-config rate limiting, caching, and cost control for LLM calls.**
+**LLM budgets that hold, per customer and per agent run, inside your Python process.**
 
-One line to install. No rewrites. Works with OpenAI, Anthropic, LangChain and LlamaIndex.
+parry holds a call's cost against a budget *before* the call is sent and settles
+the real cost afterwards, so calls made at the same moment can't all spend the
+same last dollar. There is no gateway to run. It works with the OpenAI and
+Anthropic SDKs, Google Gen AI, Mistral, Groq, Together, Ollama, Cohere and AWS
+Bedrock, and with LangGraph, the OpenAI Agents SDK, Pydantic AI, CrewAI and the
+Claude Agent SDK.
 
 [![CI](https://github.com/IND-Anshuman/parry/actions/workflows/ci.yml/badge.svg)](https://github.com/IND-Anshuman/parry/actions/workflows/ci.yml)
 [![OpenSSF Scorecard](https://api.scorecard.dev/projects/github.com/IND-Anshuman/parry/badge)](https://scorecard.dev/viewer/?uri=github.com/IND-Anshuman/parry)
@@ -11,11 +16,54 @@ One line to install. No rewrites. Works with OpenAI, Anthropic, LangChain and Ll
 
 **Documentation: [www.anshumanbuilds.dev/parry](https://www.anshumanbuilds.dev/parry/)**
 
-Drop parry in front of any OpenAI or Anthropic client and get response caching,
-per-model rate limiting, cost tracking, budget limits and retry with backoff.
-You don't configure anything or change your call sites, and it doesn't lock you
-into its own SDK. The hot path (hashing, LRU cache, token buckets, the pricing
-ledger) is Rust, exposed through [PyO3](https://pyo3.rs).
+```python
+import parry
+
+guard = parry.install()
+guard.set_budget("acme", 50.0, period="day", mode="strict")   # a customer
+
+with guard.scope("acme"), guard.run(2.0, max_calls=40) as run:  # one agent run
+    my_agent(...)            # raises before the call that would not fit
+
+print(run.spent, run.by_agent())
+```
+
+It also does the rest of what people write around an LLM client: response
+caching, rate limits, retries and cost tracking. The hot path (hashing, LRU
+cache, token buckets, the pricing ledger) is Rust, exposed through
+[PyO3](https://pyo3.rs), and adds about 0.07 ms to a call.
+
+## How well the budget holds
+
+32 threads made 640 calls against one shared $0.50 budget. The test compares the
+limit with what a mock provider billed:
+
+| Mode | Billed | Over the limit |
+|---|---|---|
+| `strict` | $0.4885 | $0 |
+| `reserve` (default) | $0.4844 | $0 in this run, $0.0014 in another |
+
+Strict never passes the limit, apart from error in the prompt-token count.
+Reserve admits a call when its prompt fits, so it can pass the limit by one
+call's output per concurrent call. On a shared store, a strict budget keeps the
+money of a worker that crashed mid-call set aside, because the provider may have
+billed it. The method, the known exceptions and the tests behind each claim are in
+[docs/budget-correctness.md](docs/budget-correctness.md).
+
+### Compared with other budgets
+
+As documented by each project on 2026-12-22:
+
+| | Where it runs | Calls in flight at the same time |
+|---|---|---|
+| **parry** | in your process; SQLite or Redis to share it | held before the call; `strict` refuses what doesn't fit |
+| [Pydantic AI `SpendLimits`](https://pydantic.dev/docs/ai/harness/spend/) | in your process, Pydantic AI only | cost is added after the response, so concurrent runs can all pass the check |
+| [LiteLLM proxy](https://docs.litellm.ai/docs/proxy/budget_reservation) | a gateway you host | an estimate is held, but a call is let in when only part of it fits, unless you turn on [fail-closed budgets](https://docs.litellm.ai/docs/proxy/fail_closed_budgets) |
+| [Cloudflare AI Gateway](https://developers.cloudflare.com/ai-gateway/features/spend-limits/) | a hosted gateway | cost is recorded after the call, so a burst can briefly pass the limit |
+
+A gateway sees every language and service you run, and parry sees one Python
+codebase. parry can't stop a leaked key used somewhere else, so set a limit at
+your provider as well.
 
 ## Install
 
@@ -53,16 +101,36 @@ print(parry.stats())
 Run the same request again and it comes back from memory: no network round
 trip and no cost.
 
-## What you get for free
+## Agents
 
-- ✅ **Response caching**: identical requests are served from an in-memory LRU (10,000 entries, 1 h TTL by default).
-- ✅ **Per-model rate limiting**: a token bucket per `provider:model`. The defaults match the providers' published tier-1 limits.
+```python
+from parry.integrations import openai_agents
+
+result = await openai_agents.run(agent, "Research this", budget=2.0, scope="acme")
+```
+
+There are adapters for LangChain and LangGraph, the OpenAI Agents SDK, Pydantic
+AI, CrewAI and the Claude Agent SDK. Each gives a run one budget that covers
+handoffs and sub-agents. Paid tools can draw on the same budget:
+
+```python
+@guard.tool(cost=0.01, on_denied="return")   # the agent reads the refusal and moves on
+def search(query: str) -> str: ...
+```
+
+See [docs/agents.md](docs/agents.md).
+
+## What you get
+
+- ✅ **Budget limits**: `max_cost_usd=10` raises `parry.BudgetExceeded` *before* sending once spend (plus what in-flight calls hold) has reached the limit. In the default `"reserve"` mode the one call that crosses the line, because of its output, is allowed to finish. In `"strict"` mode spend never passes the limit, apart from prompt-token count error. Scopes can have parents, and a `guard.run(budget=...)` gives one agent run its own cap. See [docs/budget-correctness.md](docs/budget-correctness.md).
+- ✅ **Alerts and telemetry**: a callback at 50, 75 and 90% of a budget, and OpenTelemetry spans and metrics with a [Grafana dashboard](examples/grafana/).
 - ✅ **Cost tracking**: per session and per model, and per day and lifetime when you turn on SQLite storage.
-- ✅ **Hard budget limits**: `max_cost_usd=10` raises `parry.BudgetExceeded` *before* the request that would cross the limit is sent.
+- ✅ **Per-model rate limiting**: a token bucket per `provider:model`. It starts from a safe default and takes over your account's real limit from the provider's response headers.
 - ✅ **Retry with exponential backoff and jitter** on 429s, timeouts, connection errors, 5xx and overload. It honours `Retry-After` and never retries 400/401/403/404.
 - ✅ **Streaming**: streams pass through untouched, are metered, and the assembled result is cached for the next non-streaming call.
 - ✅ **Sync and async clients**, `.with_raw_response`, the OpenAI Responses API, and Anthropic `beta.messages`.
 - ✅ **LangChain and LlamaIndex**: both work through `install()`, and both also have callback handlers.
+- ✅ **Response caching**: identical requests are served from an in-memory LRU (10,000 entries, 1 h TTL by default).
 
 ## Before / after
 
@@ -93,12 +161,14 @@ r = client.chat.completions.create(model="gpt-4o", messages=msgs)
 
 ## When to use parry
 
-1. **Iterating on prompts and pipelines.** Re-running a notebook or an eval
-   script stops re-paying for every unchanged call.
-2. **Batch jobs that hit 429s.** The token bucket spaces requests out *before*
+1. **A product with customers.** Each tenant gets a daily budget that every
+   worker shares, and one tenant can't spend another's.
+2. **Agents that run on their own.** Each run gets a ceiling in dollars, calls
+   and minutes, sub-agents and paid tools included.
+3. **Batch jobs that hit 429s.** The token bucket spaces requests out *before*
    the provider rejects them, and retries absorb the 429s that still happen.
-3. **Agents and RAG apps with a spend ceiling.** `max_cost_usd` is a hard stop,
-   and `parry.stats()` tells you where the money went, model by model.
+4. **Evals and CI.** Re-running a script stops re-paying for every unchanged
+   call, because identical requests come from the cache.
 
 ## When NOT to use parry
 
@@ -129,15 +199,22 @@ guard = Parry(
     storage="parry.db",      # optional SQLite persistence (cache + ledger)
     state=None,              # "sqlite:///x.db" / "redis://..." to share budgets
                              # and rate limits across processes and hosts
+    budget_mode="reserve",   # or "strict": never over the limit (docs/budget-correctness.md)
 )
 guard.set_rate_limit("gpt-4o", requests_per_minute=60)
 guard.set_rate_limit("gpt-4o-mini", requests_per_minute=500, tokens_per_minute=200_000)
 guard.set_pricing("my-finetune", input_per_million=3.0, output_per_million=12.0)
 
+guard.set_budget("org", 500.0, period="day", mode="strict")
+guard.set_budget("acme", 50.0, period="day", parent="org")   # checked against both
+guard.add_budget_alert(lambda a: print(a.scope, a.threshold))  # at 50%, 75% and 90%
+with guard.scope("acme"), guard.run(2.0, max_calls=40):      # one agent run, $2 and 40 calls at most
+    ...
+
 parry.install(guard)        # whole process
 with guard:                 # ...or just this block
     ...
-guard.wrap(client)          # ...or just this client
+guard.wrap(client)          # ...or just this client, down to its HTTP requests
 
 print(guard.stats.summary())
 ```
@@ -161,7 +238,8 @@ llm.invoke("What is a token bucket?")   # second identical call is a cache hit
 
 If you'd rather not hook the SDK globally, add the callback. It does rate
 limiting, budget enforcement and cost tracking, but not caching, because
-LangChain callbacks can't return a response:
+LangChain callbacks can't return a response. A callback checks the budget before
+a call but holds nothing for it:
 
 ```python
 from parry import Parry
@@ -215,11 +293,19 @@ With no active guard, the hook calls the original method directly. See
 
 - Documentation: <https://www.anshumanbuilds.dev/parry/>
 - Migrating from LiteLLM / Helicone, and a comparison: [docs/migrating.md](docs/migrating.md)
+- Budgets for agents and their frameworks: [docs/agents.md](docs/agents.md)
 - Recipes (multi-tenant, FastAPI, agents, batch, fine-tunes): [docs/recipes.md](docs/recipes.md)
 - Source: <https://github.com/IND-Anshuman/parry>
 - Issues and pricing updates: <https://github.com/IND-Anshuman/parry/issues>
 - Changelog: [CHANGELOG.md](CHANGELOG.md)
 - Contributing: [CONTRIBUTING.md](CONTRIBUTING.md)
+
+## Project
+
+- Compatibility (supported Python and SDK versions, versioning, deprecations): [COMPATIBILITY.md](COMPATIBILITY.md)
+- Where the project is going: [ROADMAP.md](ROADMAP.md)
+- Who decides, and how to become a maintainer: [GOVERNANCE.md](GOVERNANCE.md)
+- Reporting a vulnerability: [SECURITY.md](SECURITY.md)
 
 ## License
 

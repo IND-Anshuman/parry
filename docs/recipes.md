@@ -88,6 +88,61 @@ print(parry.stats().summary())
 For streaming-heavy agents, keep `stream_options={"include_usage": True}` on so
 cost is exact rather than estimated — `parry doctor` will flag it if it isn't.
 
+## Give each agent run its own budget
+
+`parry.install(max_cost_usd=5.0)` caps the whole process. To cap each run, open
+a run. It is an ephemeral scope that expires on its own, so there is nothing to
+clean up. Under a tenant's scope, the run also counts against the tenant:
+
+```python
+guard = parry.Parry(max_cost_usd=100, budget_mode="strict")
+guard.set_budget("acme", 20.0, period="day", mode="strict")
+guard.set_circuit(max_identical_calls=5)          # a stuck loop stops early
+
+with guard.scope("acme"):
+    try:
+        with guard.run(1.50) as run:              # at most $1.50 for this task
+            agent.solve(ticket)
+    except parry.BudgetExceeded:
+        log.warning("run %s hit its cap at $%.4f", run.id, run.spent)
+    except parry.LoopDetected as e:
+        log.warning("loop in %s: %s", e.scope, e.reason)
+```
+
+In strict mode the run's cap holds exactly, apart from the prompt-count error.
+Calls with no `max_tokens` get one set for them, so use a model whose maximum
+output parry knows, or pass `max_tokens`, or the call raises
+`parry.UnboundedOutput`.
+
+## A Celery sub-agent that spends from the parent run's budget
+
+Send the run's id with the task. The worker joins the run and spends from the
+same budget. Both processes need the same shared state:
+
+```python
+# web process
+guard = parry.Parry(state="redis://localhost:6379/0")
+guard.set_budget("acme", 20.0, period="day", mode="strict")
+
+with guard.scope("acme"):
+    with guard.run(3.0) as run:
+        sub_agent.delay(ticket_id, run.id)        # hand over the id, not the budget
+        ...
+
+# Celery worker
+guard = parry.Parry(state="redis://localhost:6379/0")
+
+@app.task
+def sub_agent(ticket_id, run_id):
+    with guard.run(join=run_id):                  # raises ValueError if it expired
+        solve(ticket_id)
+```
+
+The run keeps its TTL fresh while calls arrive. If the parent finishes first and
+the run goes idle past `run_ttl`, a late worker gets a `ValueError` from
+`join=`. Raise `run_ttl` or pass `ttl=` to `guard.run()` for slow queues.
+A guard that joins sees a changed mode or parent within 5 seconds, not at once.
+
 ## OpenAI-compatible providers
 
 Anything you reach with the `openai` SDK and a custom `base_url` is already

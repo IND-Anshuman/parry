@@ -20,7 +20,7 @@ client = parry.wrap(openai.OpenAI(), Parry(...))   # only this client
 ```
 
 When more than one applies, the most specific one wins: a client bound with
-`wrap()`, then the innermost `with Parry():` block, then `install()`.
+`wrap()` (or made with `parry.http_client(guard)`), then the innermost `with Parry():` block, then `install()`.
 `with parry.bypass():` turns parry off for everything inside it.
 
 `install()` can be called any number of times. Methods are never wrapped
@@ -31,24 +31,51 @@ installed. Calling it with options creates and installs a new guard.
 |---|---|---|
 | `guard` | `None` | install this `Parry` instead of creating one |
 | `sync` / `async_` | `True` / `True` | hook sync / async clients (`parry.install_async()` = async only) |
-| `openai` / `anthropic` | `True` / `True` | which SDKs to hook |
+| `openai` / `anthropic` / ... | `True` | which SDKs to hook |
+| `strict` | `False` | raise `parry.NotGuarded` when an installed SDK can't be hooked. By default parry logs a warning and that SDK's calls are not guarded |
 | `**options` | | passed to `Parry(...)` |
+
+### Guarding the HTTP client
+
+`wrap()` and `install()` hook SDK methods. `parry.http_client()` works one layer
+down, on the requests themselves, and patches nothing:
+
+```python
+client = openai.OpenAI(http_client=parry.http_client(guard))
+client = openai.AsyncOpenAI(http_client=parry.http_client(guard, async_=True))
+```
+
+It checks the budget, the run limits, the loop breaker and the rate limit
+before each request, bills it from the response body (streams included) and
+rotates pooled keys. It knows chat completions, responses, embeddings,
+Anthropic messages, Gemini, Ollama and Cohere, whichever method or library sent
+the request. Any other request passes through untouched. It doesn't cache, count prompts with
+`exact_tokens`, retry, or stop a stream halfway: use
+`guard.wrap(client)` for those. `lib="httpx"` or `"httpx2"` picks the library
+when an SDK accepts only one of them (Groq and Together take `httpx`).
+
+`wrap(client)` puts the same transport on OpenAI, Anthropic, Groq, Together and
+Ollama clients, next to the method hooks. A call is billed once: by the hook if
+there is one, by the transport otherwise. If you passed your own `http_client=`
+to the SDK, other clients may share it, so the transport then only assists the
+hooked calls and leaves the rest alone.
 
 ## `Parry(...)` options
 
 | Option | Default | Meaning |
 |---|---|---|
-| `cache` | `True` | serve identical requests from the cache |
+| `cache` | `True` | serve identical requests from the cache. `"always"` keeps caching requests that ask for varied answers in 2.0 too. See [Caching](#caching) |
 | `cache_ttl` | `3600` | seconds an entry lives; `None` = until evicted by size |
 | `cache_size` | `10_000` | maximum entries. The cache is **always** bounded; `None`/`0` is rejected |
 | `cache_max_bytes` | `256 MiB` | memory bound for the in-memory cache (keys + values); `None` = entry bound only |
 | `coalesce` | `True` | identical requests that miss at the same time wait for one provider call |
 | `state` | `None` | where budgets and rate limits live: in process (default), `"sqlite:///path.db"` or `"redis://host:6379/0"` to share them across processes. See [below](#sharing-budgets-and-rate-limits-across-processes) |
 | `budget_period` | `None` | make `max_cost_usd` a rolling budget: `"minute"`, `"hour"`, `"day"` or seconds |
-| `cache_partition` | `None` | `"scope"`: tenants (budget scopes) never share cache entries |
+| `cache_partition` | `None` | `"scope"`: tenants (budget scopes) never share cache entries. The default in 2.0. See [below](#per-tenant-cache-isolation) |
 | `rate_limit` | `True` | apply per-model token buckets |
 | `on_rate_limit` | `"wait"` | `"wait"`: sleep until a slot frees; `"raise"`: raise `parry.RateLimited` immediately |
 | `max_wait` | `60.0` | in `"wait"` mode, give up and raise `RateLimited` after this many seconds |
+| `calibrate_rate_limits` | `True` | replace the built-in rate limits with the ones the provider reports. See [Rate limits](#rate-limits) |
 | `cost_tracking` | `True` | record spend per model |
 | `max_cost_usd` | `None` | hard budget for this guard's session |
 | `retry` | `True` | retry transient failures |
@@ -56,6 +83,15 @@ installed. Calling it with options creates and installs a new guard.
 | `retry_base_delay` | `0.5` | first backoff delay in seconds (doubles each attempt, ±50% jitter) |
 | `retry_max_delay` | `30.0` | cap for any single delay, including server `Retry-After` values |
 | `storage` | `None` | path to a SQLite file for a persistent cache and spend ledger |
+| `budget_mode` | `"reserve"` | mode of the guard-wide `max_cost_usd` scope: `"reserve"` or `"strict"`. See [Budget modes](#budget-modes) |
+| `clamp_max_tokens` | `False` | in strict mode, lower a call's `max_tokens` to what the budget can afford instead of refusing it |
+| `exact_tokens` | `None` | `"near_limit"`: ask the provider to count the prompt when a call is within 20% of a limit or carries tools or media |
+| `run_ttl` | `3600` | idle seconds before a `guard.run()` scope expires |
+| `pricing_refresh` | `None` | `"daily"`: fetch LiteLLM's price list in the background and keep it fresh. Off by default. See [Pricing](#pricing) |
+| `pricing_cache` | `None` | where the refreshed price list is cached (default: `parry/litellm_prices.json` under `$XDG_CACHE_HOME`, `%LOCALAPPDATA%` on Windows, or `~/.cache`) |
+
+`PARRY_PRICING=/path/prices.json` is read when a guard is created. It is not a
+constructor option. See [Pricing](#pricing).
 
 All boolean switches and `max_cost_usd` are plain attributes, so you can
 change them at runtime (`guard.cache = False`).
@@ -75,11 +111,24 @@ guard.set_rate_limit("gpt-4o", requests_per_minute=60, provider="azure")  # one 
 Each `provider:model` pair gets its **own** bucket, because providers enforce
 limits per model. When a call comes in, parry uses the first rule that
 matches, in this order: `provider:model`, `model`, `provider:*`, `*`, then
-the built-in default.
+the limit the provider reported, then the built-in default.
 
-Built-in defaults are the providers' published **tier-1** request limits:
-500 RPM for OpenAI models and 50 RPM for Anthropic models. If your account is
-on a higher tier, raise them.
+The built-in defaults are starting points: 500 RPM for OpenAI models and 1,000
+RPM for Anthropic models. From the first response on, parry reads the real
+limit and what is left of it from the response headers (OpenAI's
+`x-ratelimit-*`, also sent by many compatible servers, and Anthropic's
+`anthropic-ratelimit-requests-*`), and holds calls when nothing is left. Some details:
+
+- A limit you set with `set_rate_limit` always wins over the headers.
+- An SDK's parsed answers don't expose their headers. parry sees them on every
+  response of a wrapped client or a `parry.http_client()`. With `install()`
+  alone it sees them on errors, streams and raw responses only.
+- A daily limit is not turned into a per-minute one. When it is used up, parry
+  pauses the model until the next unit is free.
+- Anthropic's token limits leave out cached input, so parry doesn't take them
+  over. It only pauses when one is empty.
+- With a [key pool](#multiple-api-keys) the headers describe one key, so an
+  empty one rests that key and the model's limit stays as it is.
 
 A bucket holds `burst` requests (default: the per-minute rate) and refills
 continuously. With `requests_per_minute=60`, 60 back-to-back calls go through
@@ -109,7 +158,9 @@ response is shared across keys) and your client needs no changes; the key it was
 constructed with is simply overridden per call.
 
 The header is chosen from the provider (bearer token for OpenAI-shaped SDKs,
-`x-api-key` for Anthropic). Override it for anything else:
+`x-api-key` for Anthropic), and follows whichever of `Authorization` or
+`X-Api-Key` the client really sends. Override it for anything else. A header you
+pass is always used as given, whatever the client sends:
 
 ```python
 guard.set_keys("myprovider", [k1, k2], header=("X-Api-Key", "{key}"))
@@ -133,6 +184,42 @@ guard.set_pricing("gpt-4o", input_per_million=2.0, output_per_million=8.0)  # ne
 An override only beats a more specific built-in row if it is at least as
 specific. Overriding `gpt-4o` does not reprice `gpt-4o-mini`.
 
+A model also has limits: its maximum output tokens and its context window.
+Strict budgets use the maximum output to bound a call that sets no
+`max_tokens`. Set them with the price:
+
+```python
+guard.set_pricing("my-finetune", 3.0, 12.0, max_output_tokens=16_384, context_window=128_000)
+```
+
+Passing either limit replaces both limits for that model, so a fine-tune never
+inherits another model's context window.
+
+**Loading prices from a file.** `guard.load_pricing(path)` reads a JSON file and
+returns the number of rows loaded. The file is either parry's own format or a
+copy of LiteLLM's `model_prices_and_context_window.json`:
+
+```json
+{"parry_pricing": 1, "models": {"my-finetune": {
+  "input_per_million": 3.0, "output_per_million": 12.0,
+  "max_output_tokens": 16384, "context_window": 128000}}}
+```
+
+These rows beat the built-in table. Optional keys in parry's format are
+`cached_input_per_million`, `cache_write_5m_per_million`,
+`cache_write_1h_per_million`, `batch_multiplier` and `provider`. A missing or invalid file raises
+`ValueError`. Set `PARRY_PRICING=/path/prices.json` and every guard loads the
+file when it is created. A bad file there logs a warning and the built-in table
+stays. This lets a price change land without a parry release.
+
+**Refreshing prices.** `Parry(pricing_refresh="daily")` starts a background
+thread that downloads LiteLLM's price list over HTTPS, caches it at
+`pricing_cache`, and checks again every 24 hours. It is off by default, so
+parry makes no network call unless you ask for it. Refreshed rows beat the generated part of the built-in table and lose to its
+hand-checked rows on a tie. `set_pricing`, `load_pricing` and `PARRY_PRICING`
+beat both. A failed download logs one warning and leaves the current prices in
+place. `PARRY_DISABLE` stops the download.
+
 What the recorded cost includes:
 - OpenAI: `prompt_tokens` and `completion_tokens` at standard short-context
   rates. Cached-input discounts, batch and flex tiers are not modelled, so
@@ -147,8 +234,9 @@ What the recorded cost includes:
 
 `max_cost_usd` is checked **before** every call that isn't cached. parry
 estimates the prompt's input cost with tiktoken and refuses the call if
-`spent + estimate` would exceed the limit. The call that crosses the line
-(because of its output) is allowed to finish; every call after it raises
+`spent + estimate` would exceed the limit. In the default reserve mode, the call
+that crosses the line (because of its output) is allowed to finish (see
+[Budget modes](#budget-modes) for strict mode); every call after it raises
 `parry.BudgetExceeded`. Cache hits are free and are always served.
 
 The budget covers the guard's session. `guard.reset_stats()` restarts it.
@@ -160,7 +248,9 @@ and `max_cost_usd` until the call is accounted. The check and the hold are one
 atomic step, so fifty threads (or asyncio tasks) can't all pass on the same
 remaining dollars. The hold is released when the call is billed, when it fails,
 and when an abandoned stream is garbage-collected. A call with no `max_tokens`
-holds only its prompt estimate; a stream's hold grows with its output.
+holds its prompt estimate plus `guard.budget_default_output_tokens` of output
+(4096 by default; raise it for long-output or reasoning models). A stream's
+hold grows with its output.
 
 Admission itself is unchanged: a call is let in when its *prompt* fits, so a
 lone call with a generous `max_tokens` still runs exactly as before. Holds only
@@ -230,9 +320,150 @@ with guard.reserve_tool(0.05):                 # context manager: settles the
     run_paid_tool()                            # reserved amount, releases on error
 ```
 
+For a function, the decorator does this for you, and can hand the agent a readable
+refusal instead of an exception. See [Paid tools](agents.md#paid-tools):
+
+```python
+@guard.tool(cost=0.05, on_denied="return")
+def run_paid_tool(): ...
+```
+
 Tool spend counts toward both the scope budget and `max_cost_usd`, and shows up
 as `stats.tool_cost_usd`. `reserve_tool` / `record_tool` raise `BudgetExceeded`
 if the charge wouldn't fit.
+
+### Budget modes
+
+Every budget scope, and the guard-wide `max_cost_usd`, has a mode:
+
+- `"reserve"` (default): a call is admitted when its prompt fits, and it holds
+  its prompt plus its output allowance while it runs. Spend can pass the limit
+  by at most one call's output per concurrent call.
+- `"strict"`: a call is admitted only if its prompt plus its worst-case output
+  fits. Spend never passes the limit, apart from the error in parry's local
+  prompt-token count.
+
+```python
+guard = Parry(max_cost_usd=10, budget_mode="strict")
+guard.set_budget("acme", 50.0, period="day", mode="strict")
+guard.set_budget("acme", 80.0)          # no mode=: acme stays strict
+```
+
+`set_budget()` without `mode=` keeps the stored mode, so raising a limit never
+weakens a strict scope. To make a strict scope reserve again, pass
+`mode="reserve"`. Under a strict scope parry sets the request's output cap
+(`max_completion_tokens` for OpenAI chat, `max_tokens` for Anthropic and
+OpenAI-compatible SDKs, `max_output_tokens` for Responses) when the call has
+none. A call with no cap, for a model whose maximum output parry doesn't know,
+raises `parry.UnboundedOutput`.
+
+`clamp_max_tokens=True` lowers a call's cap to what the budget can still afford
+instead of refusing the call (at least 16 tokens must fit). `stats.clamped_requests`
+counts these.
+
+[Budget correctness](budget-correctness.md) states each bound exactly, lists the
+known exceptions, and names the test that pins each one.
+
+### Nested budgets and runs
+
+`parent=` links a scope to another. A call is checked against, and charged to,
+the scope, its parent, and so on up the chain (8 levels at most) in one atomic
+step:
+
+```python
+guard.set_budget("org", 500.0, period="day")
+guard.set_budget("acme", 50.0, period="day", parent="org")   # parent must exist
+guard.set_budget("acme", 60.0, parent="")                    # "" removes the link
+```
+
+`guard.run(budget)` opens an ephemeral scope for one agent run. Its parent is
+the active scope, if that scope has a budget:
+
+```python
+with guard.scope("acme"):
+    with guard.run(2.0) as run:         # also async: `async with guard.run(2.0)`
+        agent.work()
+    print(run.spent, run.remaining)
+```
+
+A run is a ceiling and not a carve-out: it can't spend more than its parent has
+left, and its budget is not reserved out of the parent's. It expires after
+`run_ttl` idle seconds (`guard.run(2.0, ttl=600)` overrides it per run). To
+spend from the same run in another process, pass `run.id` along and join with
+`guard.run(join=run_id)`. Both guards must share a `state=`.
+
+A run is in reserve mode unless a scope above it is strict. `guard.run(2.0,
+mode="strict")` holds the run itself to its limit. A run that saw no call for
+`ttl` seconds has expired, and the next call under it raises
+`parry.RunLimitExceeded` with `reason="expired"`, since nothing is left to check
+it against. `run.agent(name, max_usd=...)` splits a run by agent: see
+[Spend per agent](agents.md#spend-per-agent).
+
+A run can also stop on something other than money:
+
+```python
+with guard.run(2.0, max_calls=40, max_seconds=300) as run:
+    agent.work()                        # raises parry.RunLimitExceeded
+    print(run.calls_remaining, run.seconds_remaining)
+```
+
+Every guarded call counts, cache hits included, because a loop answered from the
+cache is still a loop. Retries don't count. The limits are checked before a
+call, so one already in flight finishes. Workers that join the run share its
+limits, and calls in a scope or run nested inside it count too. The error has
+`run_id`, `reason` (`"max_calls"` or `"max_seconds"`) and `limit`, and is not a
+`BudgetExceeded`.
+
+### Budget alerts
+
+```python
+guard.add_budget_alert(lambda a: notify(f"{a.scope}: {a.spent_usd:.2f} of {a.limit_usd:.2f}"))
+guard.add_budget_alert(thresholds=[0.8], scope="acme")     # no callback: logs a warning
+```
+
+An alert fires right after the call that takes a budget past 50%, 75% or 90%
+(`thresholds=` changes them). It watches every budget unless you name a
+`scope`; `a.scope` is `None` for `max_cost_usd`. Each threshold fires once per
+period and per process, so four workers on one shared budget can each report
+it. The callback runs on the thread that made the call: keep it short. If it
+raises, parry logs the error. `guard.remove_budget_alerts()` drops them all.
+
+### Exact token counts
+
+parry counts a prompt locally. That is close for text and loose for images,
+files and tool definitions. `Parry(exact_tokens="near_limit")` asks the
+provider's token-count endpoint (Anthropic `count_tokens`, OpenAI Responses
+`input_tokens`) instead, only when the answer can change the decision: the call
+carries tools or media, or its cost is within 20% of a budget or a
+tokens-per-minute limit. The count is a request of its own. parry doesn't bill
+or cache it, and if it fails parry keeps the local estimate.
+`stats.exact_token_counts` counts them.
+
+A call under a strict budget does this near its limit even when the option is off,
+because the count is what the strict bound rests on.
+
+### Stopping a loop
+
+An agent stuck in a loop can spend a lot before it reaches a budget. The loop
+breaker stops it earlier:
+
+```python
+guard.set_circuit(max_identical_calls=5, window=300)         # the same request, 6th time
+guard.set_circuit("acme", max_consecutive_errors=10, cooldown=60)
+```
+
+`max_identical_calls`: once a request has been sent that many times inside
+`window` seconds, the next identical one raises `parry.LoopDetected`. Cache
+hits count.
+`max_consecutive_errors`: after that many provider errors in a row, every call
+raises for `cooldown` seconds. Then one call is let through. If it succeeds the
+circuit closes, and if it fails the circuit stays open. Errors parry raises
+itself (budget, rate limit) don't count.
+`scope=None` sets the default rule, and a scope's own rule replaces it
+entirely. `guard.remove_circuit(scope)` drops a rule and
+`guard.reset_circuit(scope)` clears what has been counted. The state is per
+process. `LoopDetected` has `scope`, `reason` (`"identical_calls"` or
+`"consecutive_errors"`), `count` and `limit`. It is not a `BudgetExceeded`.
 
 ## Retry
 
@@ -242,10 +473,20 @@ It waits `retry_base_delay × 2^(attempt-1)` with equal jitter, capped at
 `retry_max_delay`. When the server sends `retry-after-ms` or `retry-after`,
 that value is used instead, capped at the same limit.
 
+Errors that waiting can't fix are never retried, by parry or by the SDK of a
+wrapped client: an account out of credit, a spend cap, a disabled billing
+account, or a used-up Gemini daily quota, even though they arrive as a 429.
+When Gemini names a delay in the error body, parry waits that long.
+
 **SDK retries never multiply with parry's.** The OpenAI and Anthropic SDKs
 (and the OpenAI-shaped groq / together SDKs) retry twice by default
 (`max_retries=2`), inside each of parry's attempts. `max_attempts` is therefore
-a cap on **total HTTP attempts**: parry makes `max(max_attempts, max_retries + 1)
+a cap on **total HTTP attempts**.
+
+On a wrapped client (`guard.wrap(client)`) parry sees each attempt, does the
+retrying itself and stops at `max(max_attempts, max_retries + 1)`. Each attempt
+uses the next pooled key, and a strict budget must have room for a retry after a
+timeout that may have been billed. With `install()` alone parry makes `max(max_attempts, max_retries + 1)
 // (max_retries + 1)` attempts of its own (at least one). With the defaults
 that is one parry attempt of up to three SDK tries — 3 requests, not
 `3 × 3 = 9` — and a client's own `max_retries` is never cut short.
@@ -258,7 +499,7 @@ that is one parry attempt of up to three SDK tries — 3 requests, not
 | `5` | `3` | 6 (the SDK's setting wins) |
 
 To let parry own every retry (consistent policy, key rotation on each 429,
-counted in `stats.retries`), create clients with `max_retries=0`. To keep only
+counted in `stats.retries`), wrap the client, or create it with `max_retries=0`. To keep only
 the SDK's retries, set `retry=False`.
 
 ## Caching
@@ -281,6 +522,12 @@ different requests. Changing `temperature`, `response_format`,
 Not cached: streaming requests (they never *read* the cache), Responses API
 calls with `background=True`, responses that are not `completed`, and
 Anthropic `pause_turn` responses.
+
+**Requests that ask for varied answers.** Today parry caches these too: with
+`temperature` above 0 and no `seed`, or `n` above 1, a repeat returns the first
+answer. parry 2.0 will stop caching them, and 1.5 warns when it caches one. Pass
+`cache="always"` to keep caching them. Requests that leave `temperature` unset
+are cached in 2.0 as well.
 
 When a text-only stream runs to completion, parry rebuilds the full response
 and caches it, so the next identical **non-streaming** call is a hit.
@@ -360,6 +607,15 @@ timing side channel), partition the cache by scope:
 parry.install(cache_partition="scope")
 ```
 
+A run is not a tenant: runs for the same tenant share entries, and so do runs
+opened under no scope. A run another process joins shares with its tenant when the
+tenant has a budget. Otherwise parry can't tell whose it is, and it shares with
+nobody.
+
+This becomes the default in 2.0. Until then parry warns when a call under a scope
+uses the shared cache. Passing `cache_partition=None` yourself keeps one shared
+cache, now and in 2.0.
+
 ## Persistence
 
 ```python
@@ -388,8 +644,23 @@ s.cache_hits, s.cache_misses, s.cache_hit_rate, s.tokens_cached, s.cost_saved_us
 s.total_cost_usd, s.input_tokens, s.output_tokens, s.by_model
 s.requests_blocked, s.rate_limit_rejections, s.budget_rejections, s.retries, s.errors
 s.unpriced_requests, s.estimated_requests, s.tool_cost_usd, s.today_cost_usd, s.lifetime_cost_usd
+s.clamped_requests, s.exact_token_counts, s.loops_detected, s.run_limit_stops
+s.reasoning_tokens, s.reasoning_exhausted
 print(s.summary())
 ```
+
+`clamped_requests` counts calls whose `max_tokens` parry lowered to fit a strict
+budget, `exact_token_counts` counts prompts the provider counted, and
+`loops_detected` counts calls the loop breaker stopped. Observers get the same
+detail per call: `CallEvent.clamped_max_tokens` is the cap parry lowered the
+request to, or `None`.
+
+`reasoning_tokens` is the part of `output_tokens` a reasoning model spent
+thinking, when the provider reports it (OpenAI, Anthropic, Gemini). It is already
+in the cost. `reasoning_exhausted` counts answers that came back empty because
+reasoning used the whole output allowance. You pay for those in full, so
+`guard.doctor()` warns about them; raise `max_tokens` or lower the reasoning effort.
+`CallEvent.reasoning_exhausted` marks the call.
 
 For a persisted ledger, `parry doctor --db parry.db` prints plain-language
 findings, and `parry stats --serve --db parry.db` opens a small read-only
@@ -453,6 +724,10 @@ it at runtime works too, and `install()` logs a warning while it is set.
 | Model missing from the pricing table | records the call at $0, logs one warning per model, counts `unpriced_requests`. The budget can't see that spend; use `set_pricing` |
 | Rate limit exhausted | `"wait"`: sleeps, then raises `parry.RateLimited` after `max_wait`. `"raise"`: raises at once |
 | Budget reached | raises `parry.BudgetExceeded` before sending |
+| Strict budget and the call has no output bound | raises `parry.UnboundedOutput` (a `BudgetExceeded`) before sending |
+| Loop breaker tripped | raises `parry.LoopDetected` before sending |
+| Run out of calls or time | raises `parry.RunLimitExceeded` before sending |
+| Shared `state` store fails after the response arrived | keeps the charge in memory and settles it before the next call. If the store took it but its answer was lost, it is charged twice. Charges still queued when the process exits are lost, with a warning on `guard.close()` |
 | SQLite file corrupt, locked or read-only | logs a warning and continues in memory |
 | Shared `state` store unreachable | refuses the call with `parry.StateUnavailable` before sending it |
 | Redis cache unreachable | logs one warning; treats lookups as misses |
@@ -460,6 +735,7 @@ it at runtime works too, and `install()` logs a warning while it is set.
 | Request contains something that can't be hashed | skips the cache for that call; everything else still applies |
 | parry's own bookkeeping raises | logs a warning; your response is still returned |
 | SDK not installed | `install()` skips it |
+| SDK installed but not hookable | logs a warning; `install(strict=True)` raises `parry.NotGuarded` |
 | Retries exhausted | re-raises the SDK's last exception unchanged |
 
 ## Helper methods and responses parry can't read
@@ -480,6 +756,5 @@ it at runtime works too, and `install()` logs a warning while it is set.
 
 ## What isn't intercepted
 
-- embeddings, batches, files, images and audio
-- `client.with_options(...)` returns a *new* client. If you used `wrap()`,
-  wrap that one too. Global `install()` covers it automatically.
+- batches, files, images and audio
+- embeddings, unless the client is wrapped or uses `parry.http_client()`
