@@ -1,0 +1,67 @@
+name: Sync pricing
+
+# Once a week, compare src/pricing_generated.rs with LiteLLM's live price table
+# and open a pull request if it has drifted. The check reads the live table, so
+# it runs here and not on every pull request.
+
+on:
+  schedule:
+    - cron: "17 6 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  pull-requests: write
+
+concurrency:
+  group: sync-pricing
+  cancel-in-progress: false
+
+jobs:
+  sync:
+    name: Sync pricing from LiteLLM
+    runs-on: ubuntu-latest
+    if: github.repository == 'IND-Anshuman/parry'
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          # The job pushes the pricing-sync branch with the workflow token.
+          persist-credentials: true
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
+        with:
+          python-version: "3.13"
+      - name: Check whether the generated table is stale
+        id: check
+        run: |
+          # Exit code 1 means stale. Any other failure (a network error, say) fails the job.
+          set +e
+          python scripts/sync_pricing.py --check
+          status=$?
+          set -e
+          if [ "$status" -eq 0 ]; then
+            echo "stale=false" >> "$GITHUB_OUTPUT"
+          elif [ "$status" -eq 1 ]; then
+            echo "stale=true" >> "$GITHUB_OUTPUT"
+          else
+            exit "$status"
+          fi
+      - name: Regenerate and open a pull request
+        if: steps.check.outputs.stale == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python scripts/sync_pricing.py
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git checkout -B pricing-sync
+          git add src/pricing_generated.rs
+          git commit -m "Sync pricing from LiteLLM"
+          # The branch belongs to this workflow, so an older sync is replaced.
+          git push --force origin pricing-sync
+          if [ -z "$(gh pr list --head pricing-sync --state open --json number --jq '.[].number')" ]; then
+            gh pr create \
+              --base main \
+              --head pricing-sync \
+              --title "Sync pricing from LiteLLM" \
+              --body "Automated weekly sync of src/pricing_generated.rs from LiteLLM's model price table. Review the diff for implausible prices before merging."
+          fi

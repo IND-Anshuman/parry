@@ -4,16 +4,16 @@ build-backend = "maturin"
 
 [project]
 name = "llm-parry"
-version = "1.0.1"
-description = "Zero-config rate limiting, caching, and cost control for LLM calls."
+version = "1.5.0"
+description = "LLM budgets that hold, per customer and per agent run, with rate limits, caching and retries."
 readme = "README.md"
 license = "MIT"
 license-files = ["LICENSE"]
 authors = [{ name = "Anshuman Singh" }]
 requires-python = ">=3.10"
-keywords = ["llm", "openai", "anthropic", "rate-limit", "cache", "cost", "langchain", "llamaindex"]
+keywords = ["llm", "openai", "anthropic", "budget", "cost", "agents", "rate-limit", "cache", "langchain", "langgraph", "crewai"]
 classifiers = [
-    "Development Status :: 5 - Production/Stable",
+    "Development Status :: 4 - Beta",
     "Intended Audience :: Developers",
     "Operating System :: OS Independent",
     "Programming Language :: Python :: 3",
@@ -37,6 +37,11 @@ llamaindex = ["llama-index-core>=0.12"]
 otel = ["opentelemetry-sdk>=1.20"]
 litellm = ["litellm>=1.40"]
 redis = ["redis>=5"]
+langgraph = ["langchain>=1.0"]
+openai-agents = ["openai-agents>=0.20"]
+pydantic-ai = ["pydantic-ai-slim>=2.0"]
+crewai = ["crewai>=1.15"]
+claude-agent = ["claude-agent-sdk>=0.2"]
 dev = [
     "pytest>=8",
     "pytest-asyncio>=0.24",

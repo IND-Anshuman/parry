@@ -378,7 +378,7 @@ dependencies = [
 
 [[package]]
 name = "parry-native"
-version = "1.0.1"
+version = "1.5.0"
 dependencies = [
  "blake3",
  "governor",
