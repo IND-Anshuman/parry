@@ -43,7 +43,7 @@ pydantic-ai = ["pydantic-ai-slim>=2.0"]
 crewai = ["crewai>=1.15"]
 claude-agent = ["claude-agent-sdk>=0.2"]
 dev = [
-    "pytest>=8",
+    "pytest>=9.2.0",
     "pytest-asyncio>=0.24",
     "openai>=1.40",
     "anthropic>=0.40",
